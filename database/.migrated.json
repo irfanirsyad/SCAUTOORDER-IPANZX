@@ -1,0 +1,18 @@
+{
+  "completed": true,
+  "migratedAt": "2026-12-14T13:36:44.717Z",
+  "seeded": [
+    "trxLog",
+    "struk",
+    "saldoOtp",
+    "doKeys"
+  ],
+  "migrated": [
+    {
+      "key": "users",
+      "action": "merged",
+      "added": 1,
+      "total": 1
+    }
+  ]
+}

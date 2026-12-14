@@ -1,10 +1,13 @@
 {
-  "name": "sc-auto-order-rara-v16",
+  "name": "sc-auto-order-ipanzx-v16",
   "version": "16.0.0",
-  "description": "AUTO ORDER RARA",
-  "main": "app.js",
+  "description": "Auto Order Ipanzx",
+  "type": "module",
+  "main": "src/index.js",
   "scripts": {
-    "start": "node app.js"
+    "start": "node src/index.js",
+    "test": "node --test test/*.test.js",
+    "check": "node --check src/index.js"
   },
   "dependencies": {
     "archiver": "^7.0.0",

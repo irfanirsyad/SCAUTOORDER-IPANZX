@@ -2,5 +2,8 @@
   "isPanelOpen": true,
   "scripts": [],
   "apps": [],
-  "customProducts": []
+  "customProducts": [],
+  "isPanelLegalOpen": true,
+  "totalPendapatan": 0,
+  "roles": []
 }
