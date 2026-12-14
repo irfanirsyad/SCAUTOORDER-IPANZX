@@ -3,8 +3,7 @@ import { requireOwner } from '../../core/auth.js';
 import { checkoutDraft, userState } from '../../core/state.js';
 import * as payment from '../../services/payment.js';
 import * as panelRepo from '../../storage/repositories/panelRepo.js';
-import terms from '../../ui/terms.js';
-import { btnHome } from '../../ui/ui15.js';
+import { btn, btnHome } from '../../ui/ui15.js';
 
 /**
  * Registers checkout callbacks, manual payment approval/rejection, photo proof upload, and /cancel.
@@ -20,18 +19,57 @@ export function registerPaymentHandlers(bot) {
     }
     await ctx.answerCbQuery().catch(() => {});
 
-    const avail = payment.paymentAvail();
-    if (!avail.manual && !avail.auto) {
-      return payment.showScreen(
-        ctx,
-        '<blockquote>❌ <b>Metode pembayaran belum tersedia.</b> Hubungi owner.</blockquote>',
-        { inline_keyboard: [[btnHome()]] }
-      );
+    if (userState[ctx.from.id]?.step === 'WAITING_VOUCHER_INPUT') {
+      delete userState[ctx.from.id];
     }
-    if (avail.manual && !avail.auto) return payment.startPayment(ctx, d, 'manual');
-    if (avail.auto && !avail.manual) return payment.startPayment(ctx, d, 'auto');
-    return payment.showScreen(ctx, terms.methodHtml(d, avail), terms.methodKeyboard(avail));
+
+    const avail = payment.paymentAvail();
+    const isTopup =
+      d.productData?.type === 'topup_wallet' || d.productData?.type === 'topup_saldo';
+
+    if (isTopup) {
+      if (!avail.manual && !avail.auto) {
+        return payment.showScreen(
+          ctx,
+          '<blockquote>❌ <b>Metode pembayaran belum tersedia.</b> Hubungi owner.</blockquote>',
+          { inline_keyboard: [[btnHome()]] }
+        );
+      }
+      if (avail.manual && !avail.auto) return payment.startPayment(ctx, d, 'manual');
+      if (avail.auto && !avail.manual) return payment.startPayment(ctx, d, 'auto');
+    }
+
+    return payment.showScreen(ctx, payment.methodHtml(d, avail), payment.methodKeyboard(d, avail));
   });
+
+  bot.action('trx_pay_wallet', async (ctx) => payment.payWithWallet(ctx));
+
+  bot.action('trx_voucher_prompt', async (ctx) => {
+    const d = payment.getDraft(ctx);
+    if (!d) {
+      return ctx
+        .answerCbQuery('Sesi pembayaran habis. Ulangi pesanan.', { show_alert: true })
+        .catch(() => {});
+    }
+    const isTopup =
+      d.productData?.type === 'topup_wallet' || d.productData?.type === 'topup_saldo';
+    if (isTopup) {
+      return ctx
+        .answerCbQuery('Voucher tidak dapat digunakan untuk top-up saldo.', { show_alert: true })
+        .catch(() => {});
+    }
+    await ctx.answerCbQuery().catch(() => {});
+    userState[ctx.from.id] = { step: 'WAITING_VOUCHER_INPUT' };
+    return payment.showScreen(
+      ctx,
+      '<blockquote>🎟 <b>MASUKKAN KODE VOUCHER</b>\n\nKetik dan kirim kode voucher kamu sekarang.\nContoh: <code>HEMAT10</code></blockquote>',
+      {
+        inline_keyboard: [[btn('Batal', 'trx_terms_ok', 'danger', 'dilarang')]],
+      }
+    );
+  });
+
+  bot.action('trx_voucher_clear', async (ctx) => payment.clearVoucherFromDraft(ctx));
 
   bot.action('trx_pay_auto', async (ctx) => {
     const d = payment.getDraft(ctx);
@@ -39,6 +77,9 @@ export function registerPaymentHandlers(bot) {
       return ctx
         .answerCbQuery('Sesi pembayaran habis. Ulangi pesanan.', { show_alert: true })
         .catch(() => {});
+    }
+    if (userState[ctx.from.id]?.step === 'WAITING_VOUCHER_INPUT') {
+      delete userState[ctx.from.id];
     }
     return payment.startPayment(ctx, d, 'auto');
   });
@@ -50,6 +91,9 @@ export function registerPaymentHandlers(bot) {
         .answerCbQuery('Sesi pembayaran habis. Ulangi pesanan.', { show_alert: true })
         .catch(() => {});
     }
+    if (userState[ctx.from.id]?.step === 'WAITING_VOUCHER_INPUT') {
+      delete userState[ctx.from.id];
+    }
     return payment.startPayment(ctx, d, 'manual');
   });
 
@@ -57,7 +101,11 @@ export function registerPaymentHandlers(bot) {
     const userId = ctx.from.id;
     delete checkoutDraft[userId];
     await payment.releaseReserved(userId);
-    if (userState[userId] && userState[userId].step === 'PAYMENT_MANUAL_PENDING') {
+    if (
+      userState[userId] &&
+      (userState[userId].step === 'PAYMENT_MANUAL_PENDING' ||
+        userState[userId].step === 'WAITING_VOUCHER_INPUT')
+    ) {
       delete userState[userId];
     }
     await ctx.answerCbQuery('Dibatalkan').catch(() => {});

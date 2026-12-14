@@ -6,6 +6,7 @@ import { paymentAvail } from '../../services/payment.js';
 import { priceRange } from '../../services/testimoni.js';
 import * as manualPaymentsRepo from '../../storage/repositories/manualPaymentsRepo.js';
 import { nokosmRepo, noktelRepo } from '../../storage/repositories/nokosRepo.js';
+import * as referralRepo from '../../storage/repositories/referralRepo.js';
 import * as settingsRepo from '../../storage/repositories/settingsRepo.js';
 import * as storeRepo from '../../storage/repositories/storeRepo.js';
 import * as trxLogRepo from '../../storage/repositories/trxLogRepo.js';
@@ -123,6 +124,20 @@ export async function sendStartMenu(ctx, opts = {}) {
   const stats = buildStartMenuStats(ctx);
 
   if (ctx?.from?.id && !opts?.edit) {
+    const rawPayload =
+      ctx.startPayload ??
+      (typeof ctx.message?.text === 'string'
+        ? ctx.message.text.trim().split(/\s+/)[1] || ''
+        : '');
+    const refMatch = String(rawPayload || '').trim().match(/^ref_(\d+)$/i);
+    if (refMatch) {
+      try {
+        await referralRepo.bindReferrer(ctx.from.id, refMatch[1]);
+      } catch (err) {
+        console.warn('[start] bindReferrer error:', err?.message || err);
+      }
+    }
+
     const isNewStartUser = usersRepo.checkAndAddUser(ctx.from);
     const botRef = getBotInstance() || ctx;
     if (isNewStartUser) {
@@ -203,7 +218,9 @@ export function registerStartHandlers(bot) {
     if (
       uid &&
       userState[uid] &&
-      /^(NOKTEL_|NOKOSM_|CUSTOM_|ADD_)/.test(String(userState[uid].step || ''))
+      /^(NOKTEL_|NOKOSM_|CUSTOM_|ADD_|WAITING_WALLET_|WAITING_VOUCHER_|WAITING_REFERRAL_)/.test(
+        String(userState[uid].step || '')
+      )
     ) {
       delete userState[uid];
     }

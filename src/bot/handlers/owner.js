@@ -80,7 +80,7 @@ export async function showOwnerMenu(ctx) {
   if (!await requireOwner(ctx, '🚫 Kamu Bukan Owner Bot!')) return;
   const kb = {
     inline_keyboard: [
-      [U.btn('Broadcast', 'owner_broadcast', 'primary', 'anno1')],
+      [U.btn('Broadcast', 'owner_broadcast', 'primary', 'anno1'), U.btn('Voucher & Referral', 'owner_growth_menu', 'primary', 'crown')],
       [U.btn('Kelola Layanan', 'owner_layanan', 'success', 'building')],
       [U.btn('List VPS Orders', 'list_vps_orders', 'primary', 'ram'), U.btn('Manual Pay', 'manual_payments_menu', 'primary', 'card')],
       [U.btn('Setting Bot', 'menu_setting', 'primary', 'gear'), U.btn('Backup DB', 'backup_database', 'primary', 'download')],

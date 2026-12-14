@@ -6,7 +6,7 @@ import { userState, liveChatState, ownerReplyState } from '../../core/state.js';
 import { toRupiah, escapeHtml, maskNumber } from '../../utils/format.js';
 import { sendToOwner, forwardReplyToUser } from './livechat.js';
 import { NOKTEL_CATS, NOKOSM_CATS, getRoles } from '../../services/delivery.js';
-import { handlePayment, paymentAvail } from '../../services/payment.js';
+import { handlePayment, paymentAvail, applyVoucherToDraft } from '../../services/payment.js';
 import { getDropletInfoByKey } from '../../services/digitalOcean.js';
 import {
   discoverBotEgg,
@@ -32,6 +32,8 @@ import * as panelRepo from '../../storage/repositories/panelRepo.js';
 import * as settingsRepo from '../../storage/repositories/settingsRepo.js';
 import * as storeRepo from '../../storage/repositories/storeRepo.js';
 import { loadUsers } from '../../storage/repositories/usersRepo.js';
+import * as voucherRepo from '../../storage/repositories/voucherRepo.js';
+import * as walletRepo from '../../storage/repositories/walletRepo.js';
 import { postRestokToChannel } from '../../ui/restokCard.js';
 import { premiumEmoji } from '../../ui/emoji.js';
 import U from '../../ui/ui15.js';
@@ -1665,6 +1667,255 @@ export function registerTextRouter(bot) {
       case 'WAITING_BROADCAST':
         if (!isOwner(userId) || !isPrivateChat(ctx)) return next();
         return handleWaitingBroadcast(bot, ctx, userId);
+
+      case 'WAITING_VOUCHER_INPUT': {
+        if (!isPrivateChat(ctx)) return next();
+        delete userState[userId];
+        return applyVoucherToDraft(ctx, trimmed);
+      }
+
+      case 'WAITING_WALLET_TOPUP_CUSTOM': {
+        if (!isPrivateChat(ctx)) return next();
+        const digits = trimmed.replace(/[^\d]/g, '');
+        const amount = digits ? Number(digits) : NaN;
+        if (!Number.isSafeInteger(amount) || amount < 1000 || amount > 50000000) {
+          return safeReply(
+            ctx,
+            `<blockquote>❌ <b>Nominal top-up tidak valid.</b>\n\nMasukkan nominal antara <b>${escapeHtml(toRupiah(1000))}</b> – <b>${escapeHtml(toRupiah(50000000))}</b>.\nContoh: <code>25000</code></blockquote>`,
+            { parse_mode: 'HTML' }
+          );
+        }
+        delete userState[userId];
+        return handlePayment(ctx, amount, 'Top-Up Saldo Wallet', {
+          type: 'topup_wallet',
+          name: 'Top-Up Saldo Wallet',
+          price: amount,
+          topupAmount: amount,
+        });
+      }
+
+      case 'WAITING_VOUCHER_CREATE': {
+        if (!isOwner(userId)) return next();
+        const parts = trimmed.split('|').map((p) => p.trim());
+        if (parts.length < 3) {
+          return safeReply(
+            ctx,
+            '<blockquote>❌ Format voucher tidak valid.\n\nGunakan format:\n<code>KODE|TYPE|VALUE|MIN_ORDER|MAX_USES|DAYS</code>\nContoh: <code>HEMAT10|percent|10|20000|50|7</code>\nMinimal 3 bagian: <code>KODE|percent/fixed|VALUE</code></blockquote>',
+            { parse_mode: 'HTML' }
+          );
+        }
+
+        const [rawCode, rawType, rawValue, rawMinOrder = '', rawMaxUses = '', rawDays = ''] = parts;
+        const code = rawCode.toUpperCase();
+        const type = rawType.toLowerCase();
+        const value = Number(rawValue);
+        const minOrder = rawMinOrder === '' ? 0 : Number(rawMinOrder);
+        const maxUses = rawMaxUses === '' ? 0 : Number(rawMaxUses);
+        const days = rawDays === '' ? 0 : Number(rawDays);
+
+        if (!/^[A-Za-z0-9_-]{2,24}$/.test(code)) {
+          return safeReply(
+            ctx,
+            '<blockquote>❌ Kode voucher harus 2–24 karakter (huruf, angka, <code>_</code>, atau <code>-</code>).</blockquote>',
+            { parse_mode: 'HTML' }
+          );
+        }
+        if (type !== 'percent' && type !== 'fixed') {
+          return safeReply(
+            ctx,
+            '<blockquote>❌ Tipe voucher harus <code>percent</code> atau <code>fixed</code>.</blockquote>',
+            { parse_mode: 'HTML' }
+          );
+        }
+        if (!Number.isFinite(value) || value <= 0 || (type === 'percent' && value > 100)) {
+          return safeReply(
+            ctx,
+            '<blockquote>❌ Nilai diskon tidak valid. Gunakan angka &gt; 0 (maksimal 100 untuk <code>percent</code>).</blockquote>',
+            { parse_mode: 'HTML' }
+          );
+        }
+        if (
+          !Number.isInteger(minOrder) || minOrder < 0 ||
+          !Number.isInteger(maxUses) || maxUses < 0 ||
+          !Number.isFinite(days) || days < 0
+        ) {
+          return safeReply(
+            ctx,
+            '<blockquote>❌ <code>MIN_ORDER</code>, <code>MAX_USES</code>, dan <code>DAYS</code> harus angka &gt;= 0.</blockquote>',
+            { parse_mode: 'HTML' }
+          );
+        }
+
+        const expiresAt = days > 0 ? Date.now() + Math.floor(days * 86400000) : null;
+        const res = await voucherRepo.createVoucher({
+          code,
+          type,
+          value,
+          minOrder,
+          maxUses,
+          expiresAt,
+        });
+
+        if (!res?.ok) {
+          const reasonMsg = res?.reason === 'ALREADY_EXISTS'
+            ? `Kode voucher <code>${escapeHtml(code)}</code> sudah terdaftar.`
+            : `Gagal membuat voucher (${escapeHtml(res?.reason || 'UNKNOWN')}).`;
+          return safeReply(ctx, `<blockquote>❌ ${reasonMsg}</blockquote>`, {
+            parse_mode: 'HTML',
+            reply_markup: {
+              inline_keyboard: [[{ text: '🎟 Lihat Voucher', callback_data: 'owner_vouchers' }]],
+            },
+          });
+        }
+
+        delete userState[userId];
+        const v = res.voucher;
+        const discText = v.type === 'percent' ? `${v.value}%` : toRupiah(v.value);
+        const minText = v.minOrder > 0 ? toRupiah(v.minOrder) : 'Tanpa minimal';
+        const maxText = v.maxUses > 0 ? `${v.maxUses}x` : 'Unlimited';
+        const expText = v.expiresAt ? `${days} hari` : 'Selamanya';
+
+        return safeReply(
+          ctx,
+          `<blockquote>✅ <b>Voucher berhasil dibuat!</b>\n\n` +
+            `<b>Kode:</b> <code>${escapeHtml(v.code)}</code>\n` +
+            `<b>Diskon:</b> ${escapeHtml(discText)}\n` +
+            `<b>Min. Order:</b> ${escapeHtml(minText)}\n` +
+            `<b>Maks. Pakai:</b> ${escapeHtml(maxText)}\n` +
+            `<b>Masa Aktif:</b> ${escapeHtml(expText)}</blockquote>`,
+          {
+            parse_mode: 'HTML',
+            reply_markup: {
+              inline_keyboard: [[{ text: '🎟 Lihat Voucher', callback_data: 'owner_vouchers' }]],
+            },
+          }
+        );
+      }
+
+      case 'WAITING_WALLET_ADJUST': {
+        if (!isOwner(userId)) return next();
+        const match = trimmed.match(/^(\d+)\s+([+-]?\d+)(?:\s+([\s\S]+))?$/);
+        if (!match) {
+          return safeReply(
+            ctx,
+            '<blockquote>❌ Format tidak valid.\n\nGunakan format: <code>USER_ID +/-NOMINAL [catatan]</code>\nContoh:\n<code>123456 +50000 Bonus</code>\n<code>123456 -10000 Koreksi</code></blockquote>',
+            { parse_mode: 'HTML' }
+          );
+        }
+
+        const targetId = match[1];
+        const delta = Number(match[2]);
+        const note = (match[3] || '').trim();
+
+        if (!Number.isSafeInteger(delta) || delta === 0) {
+          return safeReply(
+            ctx,
+            '<blockquote>❌ Nominal penyesuaian harus bilangan bulat selain 0.</blockquote>',
+            { parse_mode: 'HTML' }
+          );
+        }
+
+        const res = await walletRepo.adjustByOwner(targetId, delta, note);
+        if (!res?.ok) {
+          return safeReply(
+            ctx,
+            `<blockquote>❌ Gagal menyesuaikan saldo (${escapeHtml(res?.reason || 'UNKNOWN')}).</blockquote>`,
+            { parse_mode: 'HTML' }
+          );
+        }
+
+        delete userState[userId];
+        const applied = res.appliedDelta;
+        const deltaSign = applied >= 0 ? '+' : '-';
+        const deltaText = `${deltaSign}${toRupiah(Math.abs(applied))}`;
+
+        if (applied !== 0) {
+          try {
+            const userTitle = applied > 0 ? '💰 <b>Saldo Wallet Ditambahkan</b>' : '💸 <b>Saldo Wallet Disesuaikan</b>';
+            const noteLine = note ? `\n<b>Catatan:</b> ${escapeHtml(note)}` : '';
+            await bot.telegram.sendMessage(
+              targetId,
+              `<blockquote>${userTitle}\n\n<b>Perubahan:</b> ${escapeHtml(deltaText)}\n<b>Saldo Sekarang:</b> ${escapeHtml(toRupiah(res.balance))}${noteLine}</blockquote>`,
+              { parse_mode: 'HTML' }
+            );
+          } catch (err) {
+            console.warn('[textRouter] gagal kirim notif wallet adjust:', err?.message || err);
+          }
+        }
+
+        return safeReply(
+          ctx,
+          `<blockquote>✅ <b>Saldo wallet berhasil disesuaikan.</b>\n\n` +
+            `<b>User ID:</b> <code>${escapeHtml(targetId)}</code>\n` +
+            `<b>Perubahan:</b> ${escapeHtml(deltaText)}\n` +
+            `<b>Saldo Akhir:</b> ${escapeHtml(toRupiah(res.balance))}` +
+            `${note ? `\n<b>Catatan:</b> ${escapeHtml(note)}` : ''}</blockquote>`,
+          { parse_mode: 'HTML' }
+        );
+      }
+
+      case 'WAITING_REFERRAL_PERCENT': {
+        if (!isOwner(userId)) return next();
+        if (!/^\d+$/.test(trimmed)) {
+          return safeReply(
+            ctx,
+            '<blockquote>❌ Persentase komisi harus angka bulat <b>1–50</b> (%).</blockquote>',
+            { parse_mode: 'HTML' }
+          );
+        }
+        const pct = Number(trimmed);
+        if (!Number.isInteger(pct) || pct < 1 || pct > 50) {
+          return safeReply(
+            ctx,
+            '<blockquote>❌ Persentase komisi referral harus antara <b>1%</b> sampai <b>50%</b>.</blockquote>',
+            { parse_mode: 'HTML' }
+          );
+        }
+        settingsRepo.set('referralPercent', pct);
+        delete userState[userId];
+        return safeReply(
+          ctx,
+          `<blockquote>✅ Persentase komisi referral diatur menjadi <b>${pct}%</b>.</blockquote>`,
+          {
+            parse_mode: 'HTML',
+            reply_markup: {
+              inline_keyboard: [[{ text: '🎁 Setting Referral', callback_data: 'owner_referral_setting' }]],
+            },
+          }
+        );
+      }
+
+      case 'WAITING_REFERRAL_MIN': {
+        if (!isOwner(userId)) return next();
+        const raw = trimmed.replace(/[.,_\s]/g, '');
+        if (!/^\d+$/.test(raw)) {
+          return safeReply(
+            ctx,
+            '<blockquote>❌ Minimal order harus berupa angka bulat &gt;= 0.</blockquote>',
+            { parse_mode: 'HTML' }
+          );
+        }
+        const minOrder = Number(raw);
+        if (!Number.isSafeInteger(minOrder) || minOrder < 0) {
+          return safeReply(
+            ctx,
+            '<blockquote>❌ Minimal order tidak valid (harus &gt;= 0).</blockquote>',
+            { parse_mode: 'HTML' }
+          );
+        }
+        settingsRepo.set('referralMinOrder', minOrder);
+        delete userState[userId];
+        return safeReply(
+          ctx,
+          `<blockquote>✅ Minimal order referral diatur menjadi <b>${escapeHtml(toRupiah(minOrder))}</b>.</blockquote>`,
+          {
+            parse_mode: 'HTML',
+            reply_markup: {
+              inline_keyboard: [[{ text: '🎁 Setting Referral', callback_data: 'owner_referral_setting' }]],
+            },
+          }
+        );
+      }
 
       default:
         return next();

@@ -34,6 +34,9 @@ export const DB_DEFAULTS = Object.freeze({
   struk: {},
   saldoOtp: {},
   doKeys: [],
+  wallets: {},
+  vouchers: {},
+  referrals: { users: {} },
 });
 
 function isStoreDbDefaultOrEmpty(db) {
@@ -62,6 +65,64 @@ function makeManualPaymentFingerprint(p) {
   return `fp:${String(p.userId ?? '')}:${String(p.timestamp ?? '')}:${String(p.amount ?? '')}:${String(p.itemName ?? '')}`;
 }
 
+function migrateSaldoOtpToWallets() {
+  if (!fs.existsSync(DB_PATHS.saldoOtp)) return null;
+  const saldoMap = readJsonSync(DB_PATHS.saldoOtp, null);
+  if (!saldoMap || typeof saldoMap !== 'object' || Array.isArray(saldoMap)) {
+    return null;
+  }
+
+  const rawWallets = readJsonSync(DB_PATHS.wallets, {});
+  const walletsMap =
+    rawWallets && typeof rawWallets === 'object' && !Array.isArray(rawWallets) ? rawWallets : {};
+
+  let migratedUsers = 0;
+  let totalAmount = 0;
+  const now = Date.now();
+
+  for (const [rawUserId, rawBalance] of Object.entries(saldoMap)) {
+    const uid = String(rawUserId || '').trim();
+    if (!uid) continue;
+
+    const bal = Number(rawBalance);
+    if (!Number.isFinite(bal) || bal <= 0) continue;
+
+    if (Object.prototype.hasOwnProperty.call(walletsMap, uid)) {
+      continue;
+    }
+
+    walletsMap[uid] = {
+      balance: bal,
+      updatedAt: now,
+      history: [
+        {
+          id: `MIG-${uid}-${now}`,
+          type: 'credit',
+          amount: bal,
+          balanceAfter: bal,
+          note: 'Migrasi saldo OTP ke Wallet',
+          ref: 'migrate:saldoOtp',
+          at: now,
+        },
+      ],
+    };
+    migratedUsers += 1;
+    totalAmount += bal;
+  }
+
+  if (migratedUsers === 0) {
+    return null;
+  }
+
+  writeJsonAtomicSync(DB_PATHS.wallets, walletsMap);
+  return {
+    key: 'wallets',
+    action: 'migrated_saldoOtp',
+    migratedUsers,
+    totalAmount,
+  };
+}
+
 /**
  * Ensure database directories & default JSON files exist, and safely migrate
  * legacy root JSON files (`database.json`, `users.json`, `manual_payments.json`)
@@ -74,23 +135,31 @@ export function ensureAndMigrateDatabases() {
   const seeded = [];
   for (const [key, filePath] of Object.entries(DB_PATHS)) {
     if (!fs.existsSync(filePath)) {
-      writeJsonAtomicSync(filePath, structuredClone(DB_DEFAULTS[key]));
+      const defaultData = Object.prototype.hasOwnProperty.call(DB_DEFAULTS, key)
+        ? DB_DEFAULTS[key]
+        : {};
+      writeJsonAtomicSync(filePath, structuredClone(defaultData));
       seeded.push(key);
     }
   }
+
+  const saldoMigration = migrateSaldoOtpToWallets();
 
   const existingMarker = readJsonSync(MIGRATION_MARKER_PATH, null);
   if (existingMarker && existingMarker.completed === true) {
     return {
       skipped: true,
       seeded,
-      migrated: [],
+      migrated: saldoMigration ? [saldoMigration] : [],
       marker: existingMarker,
       markerPath: MIGRATION_MARKER_PATH,
     };
   }
 
   const migrated = [];
+  if (saldoMigration) {
+    migrated.push(saldoMigration);
+  }
 
   // 1. Migrate legacy root users.json -> database/users.json (unique merge)
   if (fs.existsSync(ROOT_LEGACY_PATHS.users)) {

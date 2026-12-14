@@ -1,3 +1,5 @@
+import { logError } from '../../utils/logger.js';
+
 const IGNORABLE_ERROR_RE =
   /message is not modified|query is too old|response timeout expired|bot was blocked by the user|user is deactivated|message to delete not found|message can't be deleted|message to edit not found/i;
 
@@ -121,7 +123,7 @@ export async function handleBotError(err, ctx, source) {
     return info;
   }
 
-  console.error(`[ERROR] [${trigger}] [uid:${userId}] (${info.kind}): ${info.message}`);
+  logError(trigger, userId, info.kind, info.message);
 
   if (ctx?.callbackQuery && typeof ctx.answerCbQuery === 'function') {
     const shortAlert =

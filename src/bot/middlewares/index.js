@@ -12,6 +12,7 @@ import * as settingsRepo from '../../storage/repositories/settingsRepo.js';
 import { notifyOwnerNewUser } from '../../ui/qrisCanvas.js';
 import * as forceJoin from './forceJoin.js';
 import { errorBoundaryMiddleware, handleBotError } from './errorHandler.js';
+import { activityLoggerMiddleware } from '../../utils/logger.js';
 
 const RESTOK_BLOCKED_ACTION_RE =
   /^(menu_order_number|menu_up_role|shop_menu|buyvps_start|order_panel|menu_noktel|menu_nokosm|noktel_|nokosm_|buy_|orderpanel_pick_|custom_)/;
@@ -93,8 +94,9 @@ function wrapTelegramEmojiMethods(bot) {
  * @returns {import('telegraf').Telegraf}
  */
 export function registerMiddlewares(bot, options = {}) {
-  // 0. Global error boundary: membungkus SEMUA command, action, dan handler agar tidak pernah crash/stuck
+  // 0. Global error boundary + colored activity logger untuk semua command, tombol, beli, dan pesan
   bot.use(errorBoundaryMiddleware());
+  bot.use(activityLoggerMiddleware());
   if (typeof bot.catch === 'function') {
     bot.catch((err, ctx) => handleBotError(err, ctx, 'bot.catch'));
   }

@@ -3,10 +3,12 @@ import { getBotInstance, safeReply, editMenuMessage } from '../core/bot.js';
 import { getOwnerIdList } from '../core/auth.js';
 import { userState } from '../core/state.js';
 import { toRupiah, escapeHtml } from '../utils/format.js';
+import { logPaymentEvent } from '../utils/logger.js';
 import * as storeRepo from '../storage/repositories/storeRepo.js';
 import * as gamesRepo from '../storage/repositories/gamesRepo.js';
 import { noktelRepo, nokosmRepo } from '../storage/repositories/nokosRepo.js';
-import * as saldoOtpRepo from '../storage/repositories/saldoOtpRepo.js';
+import * as walletRepo from '../storage/repositories/walletRepo.js';
+import * as referralRepo from '../storage/repositories/referralRepo.js';
 import * as trxLogRepo from '../storage/repositories/trxLogRepo.js';
 import * as panelRepo from '../storage/repositories/panelRepo.js';
 import * as settingsRepo from '../storage/repositories/settingsRepo.js';
@@ -69,6 +71,7 @@ const PRODUCT_LABELS = Object.freeze({
   vps: 'VPS',
   order_panel: 'Panel Pterodactyl',
   topup_saldo: 'Deposit Saldo',
+  topup_wallet: 'Top-Up Saldo Wallet',
 });
 
 const escCP = (x) => String(x == null ? '' : x).replace(/[&<>]/g, '');
@@ -131,52 +134,116 @@ async function finalizeSale({
   productName,
   amount,
   productData,
+  tx = null,
   details = null,
 }) {
+  const isTopup =
+    productData?.type === 'topup_wallet' ||
+    productData?.type === 'topup_saldo' ||
+    productName === 'Deposit Saldo';
+
+  logPaymentEvent({
+    stage: isTopup ? 'TOPUP_OK' : 'DELIVERED',
+    from: ctx?.from,
+    userId,
+    item: productName,
+    amount: Number(amount || 0),
+    method: tx?.paymentMethod || productData?.paymentMethod || 'PAID',
+    ref: tx?.trx || '',
+  });
+
   if (testimoniResult && typeof updateTestimoniSelesai === 'function') {
     await updateTestimoniSelesai(testimoniResult, userNameFull, userId, productName, amount);
-    return;
+  } else {
+    const numericAmount = Number(amount || 0);
+    if (!isTopup) {
+      await storeRepo.addRevenue(numericAmount);
+    }
+
+    const tgUsername = ctx?.from?.username
+      ? `@${ctx.from.username}`
+      : (userNameFull || String(userId));
+
+    await trxLogRepo.record({
+      userId,
+      name: userNameFull || tgUsername || '-',
+      username: tgUsername || '',
+      total: numericAmount,
+    });
+
+    if (settingsRepo.get('notifTransaksi')) {
+      const bot = getBotInstance();
+      if (bot) {
+        const kode = Number(productData?.__kode || 0);
+        const total = Number(productData?.__total || 0) || (numericAmount + kode);
+        const metode =
+          tx?.paymentMethod ||
+          (productData?.__method === 'otomatis'
+            ? 'QRIS OTOMATIS'
+            : productData?.__method === 'wallet'
+              ? 'SALDO WALLET'
+              : 'QRIS MANUAL');
+        const strukData = strukV16.buildData({
+          trx: tx?.trx || productData?.__trx,
+          userId,
+          name: userNameFull || tgUsername,
+          username: tgUsername,
+          itemName: productName,
+          tipe: buildProductLabel(productData),
+          details: Array.isArray(details) ? details : buildReceiptDetails(productData),
+          qty: Number(productData?.qty) > 0 ? Number(productData.qty) : 1,
+          nominal: numericAmount,
+          kodeUnik: kode,
+          total,
+          metode,
+        });
+
+        await strukV16.publish(bot, strukData, { onChannelFail: notifyOwnerChannelFail });
+      }
+    }
   }
 
-  const numericAmount = Number(amount || 0);
-  if (productName !== 'Deposit Saldo') {
-    await storeRepo.addRevenue(numericAmount);
+  if (!isTopup) {
+    const paidAmount = Number(
+      tx?.price ?? productData?.__paidAmount ?? productData?.price ?? amount ?? 0
+    );
+    if (Number.isFinite(paidAmount) && paidAmount > 0) {
+      try {
+        const trxRef = tx?.trx || productData?.__trx || '';
+        const awardRes = await referralRepo.awardFirstPurchaseCommission(userId, paidAmount, trxRef, {
+          enabled: settingsRepo.get('referralEnabled') !== false,
+          percent: settingsRepo.get('referralPercent') ?? 5,
+          minOrder: settingsRepo.get('referralMinOrder') ?? 1000,
+        });
+        if (awardRes?.awarded && awardRes.commission > 0) {
+          await walletRepo.credit(awardRes.referrerId, awardRes.commission, {
+            type: 'referral',
+            note: 'Komisi Referral Transaksi Pertama',
+            ref: trxRef,
+          });
+          const tg = resolveTelegram(ctx);
+          if (tg) {
+            await tg
+              .sendMessage(
+                awardRes.referrerId,
+                `<blockquote>🎉 <b>KOMISI REFERRAL MASUK!</b>\n\n💰 Bonus: <b>+${toRupiah(awardRes.commission)}</b>\n👤 Dari transaksi pertama user yang kamu undang.\n🧾 Ref: <code>${escapeHtml(trxRef || '-')}</code></blockquote>`,
+                {
+                  parse_mode: 'HTML',
+                  reply_markup: {
+                    inline_keyboard: [
+                      [{ text: '💰 Buka Dompet', callback_data: 'menu_wallet', style: 'primary' }],
+                    ],
+                  },
+                }
+              )
+              .catch(() => {});
+          }
+        }
+      } catch (refErr) {
+        console.error('[delivery] Referral commission error:', refErr.message);
+      }
+    }
   }
-
-  const tgUsername = ctx?.from?.username
-    ? `@${ctx.from.username}`
-    : (userNameFull || String(userId));
-
-  await trxLogRepo.record({
-    userId,
-    name: userNameFull || tgUsername || '-',
-    username: tgUsername || '',
-    total: numericAmount,
-  });
-
-  if (!settingsRepo.get('notifTransaksi')) return;
-
-  const bot = getBotInstance();
-  if (!bot) return;
-
-  const kode = Number(productData?.__kode || 0);
-  const total = Number(productData?.__total || 0) || (numericAmount + kode);
-  const strukData = strukV16.buildData({
-    trx: productData?.__trx,
-    userId,
-    name: userNameFull || tgUsername,
-    username: tgUsername,
-    itemName: productName,
-    tipe: buildProductLabel(productData),
-    details: Array.isArray(details) ? details : buildReceiptDetails(productData),
-    qty: Number(productData?.qty) > 0 ? Number(productData.qty) : 1,
-    nominal: numericAmount,
-    kodeUnik: kode,
-    total,
-    metode: productData?.__method === 'otomatis' ? 'QRIS OTOMATIS' : 'QRIS MANUAL',
-  });
-
-  await strukV16.publish(bot, strukData, { onChannelFail: notifyOwnerChannelFail });
 }
 
 async function deliverNokos({
@@ -188,6 +255,7 @@ async function deliverNokos({
   userNameFull,
   productData,
   testimoniResult,
+  tx = null,
 }) {
   const tg = resolveTelegram(ctx);
   const claim = await repo.claimForDelivery(productData.itemId, userId, {
@@ -206,6 +274,9 @@ async function deliverNokos({
   const logTag = isTel ? '[NOKTEL]' : '[NOKOS]';
 
   if (!claim.ok || !claim.item) {
+    if (tx?.rethrowOnError) {
+      throw new Error('Nomor sudah tidak tersedia');
+    }
     if (tg) {
       await tg
         .sendMessage(
@@ -269,13 +340,14 @@ async function deliverNokos({
       productName: `${testiPrefix} ${c.label}`,
       amount: paidPrice,
       productData,
+      tx,
     });
   } catch (err) {
     console.error(`${logTag} finalizeSale error:`, err.message);
   }
 }
 
-export async function deliverNoktel(ctx, productData, testimoniResult = null, explicitUserId = null) {
+export async function deliverNoktel(ctx, productData, testimoniResult = null, explicitUserId = null, tx = null) {
   const userId = explicitUserId ?? ctx?.from?.id;
   const userNameFull = `${ctx?.from?.first_name || ''} ${ctx?.from?.last_name || ''}`.trim();
   return deliverNokos({
@@ -287,10 +359,11 @@ export async function deliverNoktel(ctx, productData, testimoniResult = null, ex
     userNameFull,
     productData,
     testimoniResult,
+    tx,
   });
 }
 
-export async function deliverNokosm(ctx, productData, testimoniResult = null, explicitUserId = null) {
+export async function deliverNokosm(ctx, productData, testimoniResult = null, explicitUserId = null, tx = null) {
   const userId = explicitUserId ?? ctx?.from?.id;
   const userNameFull = `${ctx?.from?.first_name || ''} ${ctx?.from?.last_name || ''}`.trim();
   return deliverNokos({
@@ -302,6 +375,7 @@ export async function deliverNokosm(ctx, productData, testimoniResult = null, ex
     userNameFull,
     productData,
     testimoniResult,
+    tx,
   });
 }
 
@@ -313,6 +387,7 @@ function normalizeDeliveryArgs(ctx, userIdOrProductData, txOrTestimoni) {
       userId,
       productData,
       testimoniResult: txOrTestimoni ?? null,
+      tx: null,
     };
   }
 
@@ -322,6 +397,7 @@ function normalizeDeliveryArgs(ctx, userIdOrProductData, txOrTestimoni) {
       userId,
       productData: txOrTestimoni.productData,
       testimoniResult: txOrTestimoni.testimoniResult ?? null,
+      tx: txOrTestimoni,
     };
   }
 
@@ -329,6 +405,7 @@ function normalizeDeliveryArgs(ctx, userIdOrProductData, txOrTestimoni) {
     userId,
     productData: txOrTestimoni || {},
     testimoniResult: null,
+    tx: txOrTestimoni && typeof txOrTestimoni === 'object' ? txOrTestimoni : null,
   };
 }
 
@@ -340,12 +417,18 @@ function normalizeDeliveryArgs(ctx, userIdOrProductData, txOrTestimoni) {
  * @param {Record<string, any> | null} [txOrTestimoni]
  */
 export async function sendProductToUser(ctx, userIdOrProductData, txOrTestimoni = null) {
+  const { userId, productData, testimoniResult, tx } = normalizeDeliveryArgs(
+    ctx,
+    userIdOrProductData,
+    txOrTestimoni
+  );
   try {
-    const { userId, productData, testimoniResult } = normalizeDeliveryArgs(
-      ctx,
-      userIdOrProductData,
-      txOrTestimoni
-    );
+    if (productData && typeof productData === 'object' && tx) {
+      if (tx.trx && !productData.__trx) productData.__trx = tx.trx;
+      if (tx.price !== undefined && productData.__paidAmount === undefined) {
+        productData.__paidAmount = Number(tx.price);
+      }
+    }
 
     const username = ctx?.from?.username || ctx?.from?.first_name || String(userId);
     const userNameFull = `${ctx?.from?.first_name || ''} ${ctx?.from?.last_name || ''}`.trim() || String(username);
@@ -354,6 +437,7 @@ export async function sendProductToUser(ctx, userIdOrProductData, txOrTestimoni 
     const tg = resolveTelegram(ctx);
 
     if (!productData || !productData.type) {
+      if (tx?.rethrowOnError) throw new Error('Data produk tidak valid');
       return safeReply(ctx, '<blockquote>❌ <b>Data produk tidak valid.</b> Hubungi owner.</blockquote>', {
         parse_mode: 'HTML',
       });
@@ -361,10 +445,10 @@ export async function sendProductToUser(ctx, userIdOrProductData, txOrTestimoni 
 
     switch (productData.type) {
       case 'noktel':
-        return await deliverNoktel(ctx, productData, testimoniResult, userId);
+        return await deliverNoktel(ctx, productData, testimoniResult, userId, tx);
 
       case 'nokosm':
-        return await deliverNokosm(ctx, productData, testimoniResult, userId);
+        return await deliverNokosm(ctx, productData, testimoniResult, userId, tx);
 
       case 'custom_link': {
         const db = storeRepo.readDb();
@@ -373,6 +457,7 @@ export async function sendProductToUser(ctx, userIdOrProductData, txOrTestimoni 
           : db.customProducts?.[Number(productData.index)];
 
         if (!item || (!item.url && !item.groupUrl)) {
+          if (tx?.rethrowOnError) throw new Error('Produk atau link pengiriman tidak ditemukan');
           return safeReply(ctx, '❌ Produk atau link pengiriman tidak ditemukan. Hubungi owner.', {
             parse_mode: 'HTML',
           });
@@ -413,6 +498,7 @@ export async function sendProductToUser(ctx, userIdOrProductData, txOrTestimoni 
           productName: `Produk: ${item.name}${role ? ` (${role.name})` : ''}`,
           amount: paid,
           productData,
+          tx,
         });
         return;
       }
@@ -422,6 +508,7 @@ export async function sendProductToUser(ctx, userIdOrProductData, txOrTestimoni 
         const g = roles[productData.g];
         const t = g && (g.types || [])[productData.t];
         if (!g || !t) {
+          if (tx?.rethrowOnError) throw new Error('Role tidak ditemukan');
           return safeReply(ctx, '❌ Role tidak ditemukan. Hubungi owner.', { parse_mode: 'HTML' });
         }
 
@@ -443,6 +530,7 @@ export async function sendProductToUser(ctx, userIdOrProductData, txOrTestimoni 
           productName: `Join ${g.name} (${t.name})`,
           amount: productData.price,
           productData,
+          tx,
         });
         return;
       }
@@ -451,11 +539,13 @@ export async function sendProductToUser(ctx, userIdOrProductData, txOrTestimoni 
         const db = storeRepo.readDb();
         const item = db.scripts?.[productData.index];
         if (!item) {
+          if (tx?.rethrowOnError) throw new Error('Script tidak ditemukan');
           return safeReply(ctx, '<blockquote>❌ <b>Script tidak ditemukan!</b> Silakan hubungi owner.</blockquote>', {
             parse_mode: 'HTML',
           });
         }
         if (!item.file_id) {
+          if (tx?.rethrowOnError) throw new Error('File script tidak tersedia');
           return safeReply(ctx, '<blockquote>❌ <b>File script tidak tersedia!</b> Silakan hubungi owner.</blockquote>', {
             parse_mode: 'HTML',
           });
@@ -483,6 +573,7 @@ export async function sendProductToUser(ctx, userIdOrProductData, txOrTestimoni 
           productName: `Script: ${item.nama}`,
           amount: item.harga,
           productData,
+          tx,
         });
         return;
       }
@@ -520,11 +611,13 @@ export async function sendProductToUser(ctx, userIdOrProductData, txOrTestimoni 
         });
 
         if (claimState.status === 'not_found') {
+          if (tx?.rethrowOnError) throw new Error('Aplikasi tidak ditemukan');
           return safeReply(ctx, '<blockquote>❌ <b>Aplikasi tidak ditemukan!</b> Silakan hubungi owner.</blockquote>', {
             parse_mode: 'HTML',
           });
         }
         if (claimState.status === 'insufficient') {
+          if (tx?.rethrowOnError) throw new Error(`Stok tidak mencukupi (tersedia ${claimState.available})`);
           return safeReply(
             ctx,
             `<blockquote>❌ <b>Stok tidak mencukupi!</b>\nStok tersedia: ${claimState.available}\nYang dibeli: ${qty}</blockquote>`,
@@ -548,6 +641,7 @@ export async function sendProductToUser(ctx, userIdOrProductData, txOrTestimoni 
           productName: `App: ${appMeta.nama} x${qty}`,
           amount: productData.total,
           productData,
+          tx,
         });
         return;
       }
@@ -585,11 +679,13 @@ export async function sendProductToUser(ctx, userIdOrProductData, txOrTestimoni 
         });
 
         if (claimState.status === 'not_found') {
+          if (tx?.rethrowOnError) throw new Error('Game tidak ditemukan');
           return safeReply(ctx, '<blockquote>❌ <b>Game tidak ditemukan!</b> Silakan hubungi owner.</blockquote>', {
             parse_mode: 'HTML',
           });
         }
         if (claimState.status === 'insufficient') {
+          if (tx?.rethrowOnError) throw new Error(`Stok game tidak mencukupi (tersedia ${claimState.available})`);
           return safeReply(
             ctx,
             `<blockquote>❌ <b>Stok tidak mencukupi!</b>\nStok tersedia: ${claimState.available}\nYang dibeli: ${qty}</blockquote>`,
@@ -613,6 +709,7 @@ export async function sendProductToUser(ctx, userIdOrProductData, txOrTestimoni 
           productName: `Game: ${gameMeta.name} (${gameMeta.gameType}) x${qty}`,
           amount: productData.total,
           productData,
+          tx,
         });
         return;
       }
@@ -658,6 +755,7 @@ export async function sendProductToUser(ctx, userIdOrProductData, txOrTestimoni 
             productName: `${labelPrefix} ${productData.ram === 0 ? 'Unlimited' : `${productData.ram / 1024}GB`}`,
             amount: productData.price,
             productData,
+            tx,
           });
         } else if (result.emailTaken) {
           userState[userId] = {
@@ -680,6 +778,7 @@ export async function sendProductToUser(ctx, userIdOrProductData, txOrTestimoni 
             { reply_markup: { inline_keyboard: [[{ text: 'Batalkan', callback_data: 'back_home' }]] } }
           );
         } else {
+          if (tx?.rethrowOnError) throw new Error(result.msg || 'Gagal membuat panel');
           await editMenuMessage(
             ctx,
             `<blockquote><b>Gagal:</b> ${result.msg}\nHubungi owner jika masalah berlanjut.</blockquote>`,
@@ -716,8 +815,10 @@ export async function sendProductToUser(ctx, userIdOrProductData, txOrTestimoni 
             productName: `Admin Panel (${d.username})`,
             amount: productData.price,
             productData,
+            tx,
           });
         } else {
+          if (tx?.rethrowOnError) throw new Error(result.msg || 'Gagal membuat Admin Panel');
           await ctx.reply(
             `<blockquote>⚠️ <b>Gagal membuat Admin Panel:</b> ${result.msg}\nSilakan hubungi owner.</blockquote>`,
             { parse_mode: 'HTML' }
@@ -744,6 +845,7 @@ export async function sendProductToUser(ctx, userIdOrProductData, txOrTestimoni 
           productName: 'Buy Ubot Premium',
           amount: productData.price,
           productData,
+          tx,
         });
         return;
       }
@@ -765,6 +867,7 @@ export async function sendProductToUser(ctx, userIdOrProductData, txOrTestimoni 
           productName: 'Join Reseller Panel Legal',
           amount: productData.price,
           productData,
+          tx,
         });
         return;
       }
@@ -786,6 +889,7 @@ export async function sendProductToUser(ctx, userIdOrProductData, txOrTestimoni 
           productName: 'Join Reseller VPS',
           amount: productData.price,
           productData,
+          tx,
         });
         return;
       }
@@ -807,6 +911,7 @@ export async function sendProductToUser(ctx, userIdOrProductData, txOrTestimoni 
           productName: 'Join Reseller Panel',
           amount: productData.price,
           productData,
+          tx,
         });
         return;
       }
@@ -907,6 +1012,7 @@ export async function sendProductToUser(ctx, userIdOrProductData, txOrTestimoni 
               productName: `VPS ${paket.toUpperCase()} - ${productData.vpsData.plan}`,
               amount: productData.vpsData.harga,
               productData,
+              tx,
             });
           } else {
             const errMsg = result.msg || '';
@@ -964,6 +1070,10 @@ export async function sendProductToUser(ctx, userIdOrProductData, txOrTestimoni 
                 { reply_markup: { inline_keyboard: retryButtons } }
               );
             } else {
+              if (tx?.rethrowOnError) {
+                if (userState[userId]?.vpsData) delete userState[userId].vpsData;
+                throw new Error(errMsg || 'Gagal membuat VPS');
+              }
               await editMenuMessage(
                 ctx,
                 `<blockquote>⚠️ <b>TRANSAKSI GAGAL</b>\n\n` +
@@ -998,6 +1108,7 @@ export async function sendProductToUser(ctx, userIdOrProductData, txOrTestimoni 
           } catch {
             // Ignore delete failure
           }
+          if (tx?.rethrowOnError) throw error;
           await ctx.reply(`<blockquote>❌ <b>Error sistem VPS:</b> ${error.message}</blockquote>`, {
             parse_mode: 'HTML',
           });
@@ -1056,6 +1167,7 @@ export async function sendProductToUser(ctx, userIdOrProductData, txOrTestimoni 
               return db;
             });
           }
+          if (tx?.rethrowOnError) throw new Error(stock.reason || 'Stok panel habis');
           await safeReply(
             ctx,
             panelTable('PANEL GAGAL DIBUAT', [
@@ -1084,6 +1196,7 @@ export async function sendProductToUser(ctx, userIdOrProductData, txOrTestimoni 
               return db;
             });
           }
+          if (tx?.rethrowOnError) throw new Error(created.msg || 'Gagal membuat panel');
           await safeReply(
             ctx,
             panelTable('PANEL GAGAL DIBUAT', [
@@ -1130,6 +1243,7 @@ export async function sendProductToUser(ctx, userIdOrProductData, txOrTestimoni 
           productName: `Panel ${plan.label}`,
           amount: Number(productData.price || plan.price || 0),
           productData,
+          tx,
           details: [
             { label: 'Paket', value: plan.label },
             { label: 'Jenis', value: plan.admin ? 'Admin Panel Pterodactyl' : 'Panel Pterodactyl' },
@@ -1138,19 +1252,43 @@ export async function sendProductToUser(ctx, userIdOrProductData, txOrTestimoni 
         return;
       }
 
+      case 'topup_wallet':
       case 'topup_saldo': {
-        const saldoMasuk = Number(productData.amount || productData.total || productData.price || 0);
+        const saldoMasuk = Number(
+          productData.topupAmount ||
+            productData.amount ||
+            tx?.price ||
+            productData.total ||
+            productData.price ||
+            0
+        );
         if (!Number.isFinite(saldoMasuk) || saldoMasuk <= 0) {
           return safeReply(ctx, '<blockquote>❌ <b>Nominal deposit tidak valid.</b> Hubungi owner.</blockquote>', {
             parse_mode: 'HTML',
           });
         }
 
-        const totalSaldo = await saldoOtpRepo.creditSaldoOtp(userId, saldoMasuk);
+        const trxRef = tx?.trx || productData.__trx || null;
+        const creditRes = await walletRepo.credit(userId, saldoMasuk, {
+          type: 'topup',
+          note: 'Top-Up Saldo Wallet',
+          ref: trxRef,
+        });
+        if (!creditRes?.ok) {
+          return safeReply(ctx, '<blockquote>❌ <b>Gagal menambahkan saldo wallet.</b> Hubungi owner.</blockquote>', {
+            parse_mode: 'HTML',
+          });
+        }
+        const totalSaldo = creditRes.balance;
         await safeReply(
           ctx,
-          `✅ <b>DEPOSIT SUKSES!</b>\n\n💰 Saldo Masuk: <b>${toRupiah(saldoMasuk)}</b>\n💼 Total Saldo: <b>${toRupiah(totalSaldo)}</b>`,
-          { parse_mode: 'HTML' }
+          `<blockquote>✅ <b>TOP-UP SALDO SUKSES!</b>\n\n💰 Saldo Masuk: <b>${toRupiah(saldoMasuk)}</b>\n💼 Saldo Sekarang: <b>${toRupiah(totalSaldo)}</b></blockquote>`,
+          {
+            parse_mode: 'HTML',
+            reply_markup: {
+              inline_keyboard: [[{ text: '💰 Buka Dompet', callback_data: 'menu_wallet', style: 'primary' }]],
+            },
+          }
         );
 
         await finalizeSale({
@@ -1161,8 +1299,9 @@ export async function sendProductToUser(ctx, userIdOrProductData, txOrTestimoni 
           productName: 'Deposit Saldo',
           amount: saldoMasuk,
           productData,
+          tx,
           details: [
-            { label: 'Jenis', value: 'Deposit Saldo' },
+            { label: 'Jenis', value: 'Top-Up Saldo Wallet' },
             { label: 'Jumlah', value: toRupiah(saldoMasuk) },
           ],
         });
@@ -1171,6 +1310,9 @@ export async function sendProductToUser(ctx, userIdOrProductData, txOrTestimoni 
 
       default:
         console.warn('[delivery] Unknown productData.type:', productData.type);
+        if (tx?.rethrowOnError) {
+          throw new Error(`Tipe produk tidak dikenali: ${productData.type}`);
+        }
         await safeReply(
           ctx,
           '<blockquote>⚠️ <b>Tipe produk tidak dikenali.</b> Silakan hubungi owner.</blockquote>',
@@ -1179,6 +1321,9 @@ export async function sendProductToUser(ctx, userIdOrProductData, txOrTestimoni 
     }
   } catch (error) {
     console.error('[ERROR] Error sending product:', error);
+    if (tx?.rethrowOnError) {
+      throw error;
+    }
     await safeReply(ctx, '<blockquote>❌ <b>Gagal mengirim produk.</b> Silakan hubungi owner.</blockquote>', {
       parse_mode: 'HTML',
     }).catch(() => {});

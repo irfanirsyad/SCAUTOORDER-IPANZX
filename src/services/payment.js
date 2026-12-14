@@ -10,8 +10,11 @@ import { isPrivateChat, isOwner } from '../core/auth.js';
 import { activeTransactions, userState, checkoutDraft } from '../core/state.js';
 import * as settingsRepo from '../storage/repositories/settingsRepo.js';
 import * as manualPaymentsRepo from '../storage/repositories/manualPaymentsRepo.js';
+import * as walletRepo from '../storage/repositories/walletRepo.js';
+import * as voucherRepo from '../storage/repositories/voucherRepo.js';
 import { noktelRepo, nokosmRepo } from '../storage/repositories/nokosRepo.js';
 import { toRupiah, escapeHtml } from '../utils/format.js';
+import { logPaymentEvent } from '../utils/logger.js';
 import { sendProductToUser } from './delivery.js';
 import {
   sendTestimoniKeChannel,
@@ -138,6 +141,7 @@ const TYPE_LABEL = Object.freeze({
   reseller_panel: 'Reseller Panel',
   vps: 'VPS',
   topup_saldo: 'Deposit Saldo',
+  topup_wallet: 'Top-Up Saldo Wallet',
   order_panel: 'Panel Pterodactyl',
 });
 
@@ -191,18 +195,46 @@ export function termsKeyboard() {
   };
 }
 
-export function methodHtml(d, avail) {
+export function methodHtml(d, avail = paymentAvail()) {
+  const pd = d?.productData || {};
+  const isTopup = pd.type === 'topup_wallet' || pd.type === 'topup_saldo';
+  const hasUser = d?.userId !== undefined && d?.userId !== null && String(d.userId) !== '';
+  const balance = hasUser ? walletRepo.getBalance(d.userId) : 0;
+  const originalPrice = Number(d?.originalPrice ?? d?.nominal ?? d?.price ?? 0);
+  const finalPrice = Number(d?.price ?? d?.nominal ?? originalPrice);
+
   const rows = [
     [`${pe('🧾')} No. Reff`, `<code>${escapeHtml(d.trx)}</code>`],
     [`${pe('🛍')} Produk`, `<b>${escapeHtml(d.itemName)}</b>`],
-    [`${pe('💰')} Harga`, `<b>${toRupiah(d.nominal)}</b>`],
   ];
+
+  if (d?.voucherCode) {
+    rows.push([`${pe('💵')} Subtotal`, toRupiah(originalPrice)]);
+    rows.push([
+      `${pe('🎟')} Voucher (${escapeHtml(d.voucherCode)})`,
+      `-${toRupiah(Number(d.discount || 0))}`,
+    ]);
+    rows.push([`${pe('💰')} Total Bayar`, `<b>${toRupiah(finalPrice)}</b>`]);
+  } else {
+    rows.push([`${pe('💰')} Harga`, `<b>${toRupiah(finalPrice)}</b>`]);
+  }
+
+  if (!isTopup && hasUser) {
+    rows.push([`${pe('💳')} Saldo Wallet`, `<b>${toRupiah(balance)}</b>`]);
+  }
+
   const mt = [];
+  if (!isTopup && hasUser) {
+    mt.push([
+      `${pe('💳')} <b>Saldo Wallet</b>`,
+      `Bayar instan pakai saldo dompet (${toRupiah(balance)})`,
+    ]);
+  }
   if (avail.auto) {
     mt.push([`${pe('⚡')} <b>QRIS Otomatis</b>`, 'Dicek otomatis, produk langsung terkirim begitu lunas']);
   }
   if (avail.manual) {
-    mt.push([`${pe('💳')} <b>QRIS Manual</b>`, 'Kirim foto bukti transfer, dicek &amp; di-ACC owner']);
+    mt.push([`${pe('🧾')} <b>QRIS Manual</b>`, 'Kirim foto bukti transfer, dicek &amp; di-ACC owner']);
   }
   return (
     rmJudul(pe('💳'), mb('PILIH METODE PEMBAYARAN')) +
@@ -211,14 +243,63 @@ export function methodHtml(d, avail) {
     '\n' +
     `<table bordered striped compact><tr><th>Metode</th><th>Keterangan</th></tr>${mt.map((r) => `<tr><td>${r[0]}</td><td>${r[1]}</td></tr>`).join('')}</table>` +
     '\n' +
-    rmCatatan('Pilih salah satu metode di bawah untuk menampilkan QRIS.')
+    rmCatatan('Pilih salah satu metode pembayaran di bawah.')
   );
 }
 
-export function methodKeyboard(avail, cancelData = 'trx_cancel') {
+export function methodKeyboard(draftOrAvail, availOrCancelData, maybeCancelData) {
+  const isAvailOnly =
+    draftOrAvail &&
+    typeof draftOrAvail === 'object' &&
+    !('trx' in draftOrAvail) &&
+    !('productData' in draftOrAvail) &&
+    !('userId' in draftOrAvail) &&
+    ('auto' in draftOrAvail || 'manual' in draftOrAvail);
+
+  const draft = isAvailOnly ? null : draftOrAvail;
+  const avail = isAvailOnly
+    ? draftOrAvail
+    : availOrCancelData && typeof availOrCancelData === 'object'
+      ? availOrCancelData
+      : paymentAvail();
+  const cancelData = isAvailOnly
+    ? typeof availOrCancelData === 'string'
+      ? availOrCancelData
+      : 'trx_cancel'
+    : typeof maybeCancelData === 'string'
+      ? maybeCancelData
+      : typeof availOrCancelData === 'string'
+        ? availOrCancelData
+        : 'trx_cancel';
+
+  const pd = draft?.productData || {};
+  const isTopup = pd.type === 'topup_wallet' || pd.type === 'topup_saldo';
   const rows = [];
+
+  if (draft && !isTopup) {
+    const balance = draft.userId != null ? walletRepo.getBalance(draft.userId) : 0;
+    const price = Number(draft.price ?? draft.nominal ?? 0);
+    rows.push([
+      btn(
+        'Saldo Wallet (' + toRupiah(balance) + ')',
+        'trx_pay_wallet',
+        balance >= price ? 'success' : 'primary',
+        'card'
+      ),
+    ]);
+  }
+
   if (avail.auto) rows.push([btn('QRIS Otomatis', 'trx_pay_auto', 'success', 'lightning')]);
   if (avail.manual) rows.push([btn('QRIS Manual', 'trx_pay_manual', 'primary', 'card')]);
+
+  if (draft && !isTopup) {
+    if (!draft.voucherCode) {
+      rows.push([btn('Pakai Voucher', 'trx_voucher_prompt', 'primary', 'ticket')]);
+    } else {
+      rows.push([btn('Hapus Voucher (' + draft.voucherCode + ')', 'trx_voucher_clear', 'danger', 'dilarang')]);
+    }
+  }
+
   rows.push([btn('Batalkan', cancelData, 'danger', 'dilarang')]);
   return { inline_keyboard: rows };
 }
@@ -561,6 +642,7 @@ export function paymentConfirmCaption({ username, harga, produkId, ts }) {
 export function manualProductId(pd, itemName) {
   if (!pd) return String(itemName || '-');
   const t = String(pd.type || 'PRODUK').toUpperCase();
+  if (pd.type === 'topup_wallet') return 'TOPUP-WALLET';
   if (pd.type === 'topup_saldo') return 'TOPUP-SALDO';
   const id = pd.productId ?? pd.itemId ?? pd.gameId ?? pd.id;
   if (id != null && id !== '') return `${t}-${id}`;
@@ -708,6 +790,8 @@ export async function startKipayCharge(ctx, o) {
     status: 'pending',
     messageId: msg && msg.message_id,
     paymentMethod: 'otomatis',
+    voucherCode: o.voucherCode || null,
+    voucherRedeemed: Boolean(o.voucherRedeemed),
     stop: null,
   };
   activeTransactions[userId] = rec;
@@ -772,6 +856,10 @@ export async function startKipayCharge(ctx, o) {
       if (st === 'expired' || Date.now() > deadline + 60000) {
         await finish('<blockquote>❌ <b>QRIS kedaluwarsa.</b> Silakan ulangi transaksi.</blockquote>');
         await releaseReserved(userId);
+        if (rec.voucherCode && rec.voucherRedeemed) {
+          await voucherRepo.rollbackVoucher(rec.voucherCode, userId);
+          rec.voucherRedeemed = false;
+        }
         if (o.onExpire) o.onExpire();
       }
     } catch (e) {
@@ -780,6 +868,10 @@ export async function startKipayCharge(ctx, o) {
       if (errs > 15) {
         await finish('<blockquote>⚠️ <b>Gangguan sistem pembayaran.</b> Hubungi owner.</blockquote>');
         await releaseReserved(userId);
+        if (rec.voucherCode && rec.voucherRedeemed) {
+          await voucherRepo.rollbackVoucher(rec.voucherCode, userId);
+          rec.voucherRedeemed = false;
+        }
       }
     } finally {
       busy = false;
@@ -796,7 +888,7 @@ export async function startKipayCharge(ctx, o) {
 
 // ─── Checkout Entry & Payment Execution ─────────────────────────────────────
 
-export async function handlePayment(ctx, nominal, itemName, productData = {}) {
+export async function handlePayment(ctx, nominalOrProduct, itemName, productData = {}) {
   if (!isPrivateChat(ctx)) {
     await ctx.answerCbQuery?.().catch(() => {});
     const botUsername = ctx?.botInfo?.username || getBotInstance()?.botInfo?.username || '';
@@ -814,14 +906,44 @@ export async function handlePayment(ctx, nominal, itemName, productData = {}) {
     });
   }
 
+  let resolvedNominal = nominalOrProduct;
+  let resolvedItemName = itemName;
+  let resolvedProductData = productData || {};
+  if (nominalOrProduct && typeof nominalOrProduct === 'object') {
+    const obj = nominalOrProduct;
+    resolvedNominal = Number(obj.price ?? obj.topupAmount ?? obj.amount ?? 0);
+    resolvedItemName = obj.name || obj.itemName || 'Produk';
+    resolvedProductData = obj;
+  }
+
+  const price = Number(resolvedNominal);
+  if (!Number.isFinite(price) || price < 1) {
+    return safeReply(ctx, '<blockquote>❌ <b>Nominal pembayaran tidak valid.</b></blockquote>', {
+      parse_mode: 'HTML',
+    });
+  }
+
   const draft = {
-    nominal: Number(nominal),
-    itemName,
-    productData: productData || {},
+    userId,
+    nominal: price,
+    price,
+    originalPrice: price,
+    voucherCode: null,
+    discount: 0,
+    itemName: resolvedItemName,
+    productData: resolvedProductData,
     trx: newTrxRef(),
     at: Date.now(),
   };
   checkoutDraft[userId] = draft;
+  logPaymentEvent({
+    stage: 'CHECKOUT',
+    from: ctx?.from,
+    userId,
+    item: resolvedItemName,
+    amount: price,
+    ref: draft.trx,
+  });
 
   try {
     await ctx.answerCbQuery?.();
@@ -830,6 +952,281 @@ export async function handlePayment(ctx, nominal, itemName, productData = {}) {
   }
 
   return showScreen(ctx, termsHtml(draft), termsKeyboard());
+}
+
+const VOUCHER_ERROR_MESSAGES = Object.freeze({
+  NOT_FOUND: 'Kode voucher tidak ditemukan.',
+  INACTIVE: 'Voucher tersebut sedang tidak aktif.',
+  EXPIRED: 'Voucher tersebut sudah kedaluwarsa.',
+  MAX_USES_REACHED: 'Kuota penggunaan voucher sudah habis.',
+  ALREADY_USED: 'Kamu sudah pernah menggunakan voucher ini.',
+});
+
+export async function applyVoucherToDraft(ctx, rawCode) {
+  const userId = ctx?.from?.id;
+  if (!userId) return;
+
+  const draft = getDraft(ctx);
+  if (!draft) {
+    delete checkoutDraft[userId];
+    return safeReply(
+      ctx,
+      '<blockquote>⚠️ <b>Sesi checkout sudah kedaluwarsa.</b> Silakan ulangi pesanan.</blockquote>',
+      { parse_mode: 'HTML', reply_markup: { inline_keyboard: [[btnHome()]] } }
+    );
+  }
+
+  const isTopup =
+    draft.productData?.type === 'topup_wallet' || draft.productData?.type === 'topup_saldo';
+  if (isTopup) {
+    await safeReply(
+      ctx,
+      '<blockquote>❌ <b>Voucher tidak dapat digunakan untuk top-up saldo.</b></blockquote>',
+      { parse_mode: 'HTML' }
+    );
+    return showScreen(ctx, methodHtml(draft), methodKeyboard(draft));
+  }
+
+  const originalPrice = Number(draft.originalPrice ?? draft.nominal ?? draft.price ?? 0);
+  const res = voucherRepo.previewDiscount(rawCode, userId, originalPrice);
+
+  if (!res.ok) {
+    const reasonText =
+      res.reason === 'MIN_ORDER_NOT_MET'
+        ? `Minimal belanja untuk voucher ini adalah <b>${toRupiah(res.minOrder || 0)}</b>.`
+        : VOUCHER_ERROR_MESSAGES[res.reason] ||
+          `Voucher tidak dapat digunakan (${escapeHtml(res.reason || 'INVALID')}).`;
+
+    await safeReply(ctx, `<blockquote>❌ ${reasonText}</blockquote>`, { parse_mode: 'HTML' });
+    return showScreen(ctx, methodHtml(draft), methodKeyboard(draft));
+  }
+
+  draft.voucherCode = res.code;
+  draft.discount = res.discount;
+  draft.price = res.finalPrice;
+  draft.nominal = res.finalPrice;
+
+  await safeReply(
+    ctx,
+    `<blockquote>✅ <b>Voucher <code>${escapeHtml(res.code)}</code> berhasil diterapkan!</b>\nPotongan: <b>-${toRupiah(res.discount)}</b>\nTotal Bayar: <b>${toRupiah(res.finalPrice)}</b></blockquote>`,
+    { parse_mode: 'HTML' }
+  );
+  return showScreen(ctx, methodHtml(draft), methodKeyboard(draft));
+}
+
+export async function clearVoucherFromDraft(ctx) {
+  const draft = getDraft(ctx);
+  if (!draft) {
+    if (ctx?.from?.id) delete checkoutDraft[ctx.from.id];
+    if (ctx?.callbackQuery) {
+      return ctx
+        .answerCbQuery('Sesi pembayaran habis. Ulangi pesanan.', { show_alert: true })
+        .catch(() => {});
+    }
+    return safeReply(
+      ctx,
+      '<blockquote>⚠️ <b>Sesi pembayaran habis.</b> Ulangi pesanan.</blockquote>',
+      { parse_mode: 'HTML', reply_markup: { inline_keyboard: [[btnHome()]] } }
+    );
+  }
+
+  draft.voucherCode = null;
+  draft.discount = 0;
+  draft.price = Number(draft.originalPrice ?? draft.nominal ?? 0);
+  draft.nominal = draft.price;
+
+  if (ctx?.callbackQuery) {
+    await ctx.answerCbQuery('Voucher dihapus').catch(() => {});
+  }
+  return showScreen(ctx, methodHtml(draft), methodKeyboard(draft));
+}
+
+export async function payWithWallet(ctx) {
+  const userId = ctx?.from?.id;
+  if (!userId) return;
+
+  if (userState[userId]?.step === 'WAITING_VOUCHER_INPUT') {
+    delete userState[userId];
+  }
+
+  const draft = getDraft(ctx);
+  if (!draft) {
+    delete checkoutDraft[userId];
+    if (ctx?.callbackQuery) {
+      return ctx
+        .answerCbQuery('Sesi pembayaran habis. Ulangi pesanan.', { show_alert: true })
+        .catch(() => {});
+    }
+    return safeReply(
+      ctx,
+      '<blockquote>⚠️ <b>Sesi pembayaran habis.</b> Ulangi pesanan.</blockquote>',
+      { parse_mode: 'HTML', reply_markup: { inline_keyboard: [[btnHome()]] } }
+    );
+  }
+
+  if (activeTransactions[userId]) {
+    if (ctx?.callbackQuery) {
+      await ctx.answerCbQuery('Ada transaksi pending. Ketik /cancel.', { show_alert: true }).catch(() => {});
+    }
+    return safeReply(ctx, '<blockquote>⚠️ <b>Ada transaksi pending.</b> Ketik /cancel.</blockquote>', {
+      parse_mode: 'HTML',
+    });
+  }
+
+  const isTopup =
+    draft.productData?.type === 'topup_wallet' || draft.productData?.type === 'topup_saldo';
+  if (isTopup) {
+    if (ctx?.callbackQuery) {
+      return ctx
+        .answerCbQuery('Top-up saldo tidak dapat dibayar menggunakan Saldo Wallet.', { show_alert: true })
+        .catch(() => {});
+    }
+    return safeReply(
+      ctx,
+      '<blockquote>❌ <b>Top-up saldo tidak dapat dibayar menggunakan Saldo Wallet.</b></blockquote>',
+      { parse_mode: 'HTML' }
+    );
+  }
+
+  const originalPrice = Number(draft.originalPrice ?? draft.nominal ?? draft.price ?? 0);
+  let payAmount = Number(draft.price ?? draft.nominal ?? originalPrice);
+  let redeemedCode = null;
+  let discount = Number(draft.discount || 0);
+
+  if (draft.voucherCode) {
+    const redeem = await voucherRepo.redeemVoucher(draft.voucherCode, userId, originalPrice);
+    if (!redeem.ok) {
+      draft.voucherCode = null;
+      draft.discount = 0;
+      draft.price = originalPrice;
+      draft.nominal = originalPrice;
+      const msg =
+        VOUCHER_ERROR_MESSAGES[redeem.reason] || 'Voucher sudah tidak valid dan telah dihapus.';
+      if (ctx?.callbackQuery) {
+        await ctx.answerCbQuery(msg, { show_alert: true }).catch(() => {});
+      } else {
+        await safeReply(ctx, `<blockquote>⚠️ ${msg}</blockquote>`, { parse_mode: 'HTML' });
+      }
+      return showScreen(ctx, methodHtml(draft), methodKeyboard(draft));
+    }
+    redeemedCode = redeem.code;
+    discount = redeem.discount;
+    payAmount = Number(redeem.finalPrice);
+  }
+
+  if (payAmount > 0) {
+    const deb = await walletRepo.debit(userId, payAmount, {
+      type: 'purchase',
+      note: draft.productData?.name || draft.itemName || 'Pembelian',
+      ref: draft.trx,
+    });
+    if (!deb.ok) {
+      if (redeemedCode) {
+        await voucherRepo.rollbackVoucher(redeemedCode, userId);
+      }
+      if (ctx?.callbackQuery) {
+        await ctx.answerCbQuery('Saldo wallet tidak mencukupi!', { show_alert: true }).catch(() => {});
+      }
+      return showScreen(
+        ctx,
+        `<blockquote>❌ <b>Saldo Wallet Tidak Mencukupi!</b>\n\n` +
+          `💰 Saldo Kamu: <b>${toRupiah(deb.balance)}</b>\n` +
+          `🧾 Total Bayar: <b>${toRupiah(payAmount)}</b>\n` +
+          `📉 Kurang: <b>${toRupiah(Math.max(0, payAmount - deb.balance))}</b></blockquote>`,
+        {
+          inline_keyboard: [
+            [btn('➕ Top-Up Saldo', 'wallet_topup', 'success')],
+            [btn('Kembali', 'trx_terms_ok', 'primary', 'back')],
+          ],
+        }
+      );
+    }
+  }
+
+  delete checkoutDraft[userId];
+  if (ctx?.callbackQuery) {
+    await ctx.answerCbQuery('Pembayaran diproses!').catch(() => {});
+  }
+  try {
+    await ctx.deleteMessage?.();
+  } catch {
+    // Ignore delete failure
+  }
+
+  const pd = {
+    ...(draft.productData || {}),
+    __trx: draft.trx,
+    __method: 'wallet',
+    __kode: 0,
+    __total: payAmount,
+    __paidAmount: payAmount,
+    __voucherCode: redeemedCode,
+    __discount: discount,
+    __originalPrice: originalPrice,
+  };
+
+  const userName = `${ctx.from.first_name || ''} ${ctx.from.last_name || ''}`.trim();
+  const tgUser = ctx.from.username ? `@${ctx.from.username}` : userName;
+  const testimoniResult = await sendTestimoniKeChannel(
+    userName,
+    userId,
+    draft.itemName,
+    payAmount,
+    tgUser,
+    buildReceiptDetails(pd),
+    pd
+  );
+  if (testimoniResult?.trxData) {
+    testimoniResult.trxData.metode = 'SALDO WALLET';
+  }
+
+  const tx = {
+    trx: draft.trx,
+    userId,
+    itemName: draft.itemName,
+    productData: pd,
+    testimoniResult,
+    rethrowOnError: true,
+  };
+
+  try {
+    await sendProductToUser(ctx, userId, {
+      ...tx,
+      paymentMethod: 'SALDO WALLET',
+      price: payAmount,
+      originalPrice,
+      voucherCode: redeemedCode,
+      discount,
+    });
+  } catch (err) {
+    console.error('[payment] payWithWallet delivery failed, rolling back:', err);
+    if (payAmount > 0) {
+      await walletRepo.refund(userId, payAmount, {
+        type: 'refund',
+        note: `Refund otomatis (pengiriman gagal: ${draft.itemName || draft.trx})`,
+        ref: draft.trx,
+      });
+    }
+    if (redeemedCode) {
+      await voucherRepo.rollbackVoucher(redeemedCode, userId);
+    }
+    notifAdmin('error', [
+      ['Jenis', 'Gagal kirim produk via Saldo Wallet (auto-refund)'],
+      ['User', String(userId)],
+      ['Item', String(draft.itemName || '-')],
+      ['Ref', String(draft.trx)],
+      ['Error', String(err?.message || err)],
+    ]);
+    await safeReply(
+      ctx,
+      `<blockquote>❌ <b>Gagal memproses pengiriman produk.</b>\n` +
+        (payAmount > 0
+          ? `💰 Saldo sebesar <b>${toRupiah(payAmount)}</b> telah dikembalikan otomatis ke Wallet kamu.`
+          : '🎟 Voucher kamu telah dikembalikan otomatis.') +
+        `</blockquote>`,
+      { parse_mode: 'HTML', reply_markup: { inline_keyboard: [[btnHome()]] } }
+    ).catch(() => {});
+  }
 }
 
 export async function startPayment(ctx, draft, method) {
@@ -846,9 +1243,98 @@ export async function startPayment(ctx, draft, method) {
     });
   }
 
-  delete checkoutDraft[userId];
   const pd = draft.productData || {};
+  const isTopup = pd.type === 'topup_wallet' || pd.type === 'topup_saldo';
+  const originalPrice = Number(draft.originalPrice ?? draft.nominal ?? draft.price ?? 0);
+  let payAmount = Number(draft.price ?? draft.nominal ?? originalPrice);
+
+  // 100% discount voucher (Rp 0) should never hit QRIS APIs
+  if (!isTopup && payAmount <= 0) {
+    return payWithWallet(ctx);
+  }
+
+  let voucherCode = null;
+  let voucherRedeemed = false;
+  let discount = Number(draft.discount || 0);
+
+  if (draft.voucherCode && !isTopup) {
+    const redeem = await voucherRepo.redeemVoucher(draft.voucherCode, userId, originalPrice);
+    if (!redeem.ok) {
+      draft.voucherCode = null;
+      draft.discount = 0;
+      draft.price = originalPrice;
+      draft.nominal = originalPrice;
+      const msg =
+        VOUCHER_ERROR_MESSAGES[redeem.reason] || 'Voucher sudah tidak valid dan telah dihapus.';
+      await safeReply(ctx, `<blockquote>⚠️ ${msg}</blockquote>`, { parse_mode: 'HTML' });
+      return showScreen(ctx, methodHtml(draft), methodKeyboard(draft));
+    }
+    voucherCode = redeem.code;
+    voucherRedeemed = true;
+    discount = redeem.discount;
+    payAmount = Number(redeem.finalPrice);
+
+    if (payAmount <= 0) {
+      // Redeemed to Rp 0 right at checkout; deliver without QRIS
+      delete checkoutDraft[userId];
+      try {
+        await ctx.deleteMessage?.();
+      } catch {
+        // Ignore delete failure
+      }
+      pd.__trx = draft.trx;
+      pd.__method = 'wallet';
+      pd.__kode = 0;
+      pd.__total = 0;
+      pd.__paidAmount = 0;
+      pd.__voucherCode = voucherCode;
+      pd.__discount = discount;
+      pd.__originalPrice = originalPrice;
+      const userName = `${ctx.from.first_name || ''} ${ctx.from.last_name || ''}`.trim();
+      const tgUser = ctx.from.username ? `@${ctx.from.username}` : userName;
+      const testimoni = await sendTestimoniKeChannel(
+        userName,
+        userId,
+        draft.itemName,
+        0,
+        tgUser,
+        buildReceiptDetails(pd),
+        pd
+      );
+      if (testimoni?.trxData) testimoni.trxData.metode = 'VOUCHER 100%';
+      try {
+        await sendProductToUser(ctx, userId, {
+          trx: draft.trx,
+          userId,
+          itemName: draft.itemName,
+          productData: pd,
+          testimoniResult: testimoni,
+          paymentMethod: 'SALDO WALLET',
+          price: 0,
+          originalPrice,
+          voucherCode,
+          discount,
+          rethrowOnError: true,
+        });
+      } catch (err) {
+        await voucherRepo.rollbackVoucher(voucherCode, userId);
+        await safeReply(
+          ctx,
+          '<blockquote>❌ <b>Gagal mengirim produk.</b> Voucher kamu dikembalikan otomatis.</blockquote>',
+          { parse_mode: 'HTML', reply_markup: { inline_keyboard: [[btnHome()]] } }
+        ).catch(() => {});
+      }
+      return;
+    }
+  }
+
+  delete checkoutDraft[userId];
   pd.__trx = draft.trx;
+  pd.__paidAmount = payAmount;
+  pd.__voucherCode = voucherCode;
+  pd.__voucherRedeemed = voucherRedeemed;
+  pd.__discount = discount;
+  pd.__originalPrice = originalPrice;
 
   try {
     await ctx.deleteMessage?.();
@@ -859,9 +1345,11 @@ export async function startPayment(ctx, draft, method) {
   if (method === 'auto') {
     pd.__method = 'otomatis';
     const r = await startKipayCharge(ctx, {
-      nominal: draft.nominal,
+      nominal: payAmount,
       itemName: draft.itemName,
       trx: draft.trx,
+      voucherCode,
+      voucherRedeemed,
       cancelData: 'cancel_trx',
       onPaid: async (q) => {
         pd.__kode = q.uniqueCode;
@@ -872,7 +1360,7 @@ export async function startPayment(ctx, draft, method) {
           userName,
           userId,
           draft.itemName,
-          draft.nominal,
+          payAmount,
           tgUser,
           buildReceiptDetails(pd),
           pd
@@ -885,6 +1373,9 @@ export async function startPayment(ctx, draft, method) {
 
     if (!paymentAvail().manual) {
       await releaseReserved(userId);
+      if (voucherCode && voucherRedeemed) {
+        await voucherRepo.rollbackVoucher(voucherCode, userId);
+      }
       return safeReply(
         ctx,
         '<blockquote>❌ <b>QRIS otomatis gagal dibuat.</b> Coba lagi sebentar atau hubungi owner.</blockquote>',
@@ -904,6 +1395,9 @@ export async function startPayment(ctx, draft, method) {
   const manualPath = getManualQrisPath();
   if (!fs.existsSync(manualPath)) {
     await releaseReserved(userId);
+    if (voucherCode && voucherRedeemed) {
+      await voucherRepo.rollbackVoucher(voucherCode, userId);
+    }
     return safeReply(
       ctx,
       '<blockquote>❌ <b>QRIS manual belum diatur oleh owner.</b> Silakan hubungi owner.</blockquote>',
@@ -912,7 +1406,7 @@ export async function startPayment(ctx, draft, method) {
   }
 
   const fee = 1 + Math.floor(Math.random() * 99);
-  const totalBayar = draft.nominal + fee;
+  const totalBayar = payAmount + fee;
   pd.__kode = fee;
   pd.__total = totalBayar;
 
@@ -924,7 +1418,7 @@ export async function startPayment(ctx, draft, method) {
 
   await sendQrisCard(ctx, {
     itemName: draft.itemName,
-    nominal: draft.nominal,
+    nominal: payAmount,
     kode: fee,
     total: totalBayar,
     imgUrl,
@@ -938,7 +1432,11 @@ export async function startPayment(ctx, draft, method) {
     itemName: draft.itemName,
     amount: totalBayar,
     productData: pd,
-    nominal: draft.nominal,
+    nominal: payAmount,
+    originalPrice,
+    voucherCode,
+    voucherRedeemed,
+    discount,
   };
 }
 
@@ -966,6 +1464,10 @@ export async function submitManualPayment(ctx, userId, state) {
     timestamp: Date.now(),
     status: 'pending',
     productData: state.productData,
+    voucherCode: state.voucherCode || state.productData?.__voucherCode || null,
+    voucherRedeemed: Boolean(state.voucherRedeemed || state.productData?.__voucherRedeemed),
+    discount: Number(state.discount || state.productData?.__discount || 0),
+    originalPrice: Number(state.originalPrice || state.productData?.__originalPrice || state.nominal || 0),
   };
 
   const savedPayment = await manualPaymentsRepo.addManualPayment(paymentEntry);
@@ -987,7 +1489,8 @@ export async function submitManualPayment(ctx, userId, state) {
           [
             {
               text:
-                savedPayment.productData?.type === 'topup_saldo'
+                savedPayment.productData?.type === 'topup_saldo' ||
+                savedPayment.productData?.type === 'topup_wallet'
                   ? '✅ Terima & Tambah Saldo'
                   : '✅ Terima & Kirim Produk',
               callback_data: `approve_payment_${savedPayment.id}`,
@@ -1085,6 +1588,14 @@ export async function approveManualPayment(botOrCtx, ctxOrId, maybeIdOrIndex) {
     return;
   }
 
+  const rejectVoucherCode = payment.voucherCode || payment.productData?.__voucherCode || null;
+  const rejectVoucherRedeemed = Boolean(
+    payment.voucherRedeemed || payment.productData?.__voucherRedeemed
+  );
+  if (rejectVoucherCode && rejectVoucherRedeemed) {
+    await voucherRepo.rollbackVoucher(rejectVoucherCode, payment.userId);
+  }
+
   try {
     await ctx.editMessageCaption(
       `<blockquote><b>✅ PEMBAYARAN DITERIMA</b>\n\n` +
@@ -1119,8 +1630,13 @@ export async function approveManualPayment(botOrCtx, ctxOrId, maybeIdOrIndex) {
     };
 
     if (payment.productData) {
-      if (payment.productData.type === 'topup_saldo') {
-        const saldoMasuk = Number(payment.productData.amount || payment.amount);
+      if (payment.productData.type === 'topup_saldo' || payment.productData.type === 'topup_wallet') {
+        const saldoMasuk = Number(
+          payment.productData.topupAmount ||
+            payment.productData.amount ||
+            payment.nominal ||
+            payment.amount
+        );
         const testiDeposit = await sendTestimoniKeChannel(
           payment.userName,
           payment.userId,
@@ -1131,7 +1647,7 @@ export async function approveManualPayment(botOrCtx, ctxOrId, maybeIdOrIndex) {
             { label: 'Jenis', value: 'Deposit Saldo' },
             { label: 'Jumlah', value: 'Rp ' + saldoMasuk.toLocaleString('id-ID') },
           ],
-          { type: 'topup_saldo', __trx: payment.productData.__trx, __method: 'manual' }
+          { type: payment.productData.type, __trx: payment.productData.__trx, __method: 'manual' }
         );
         await sendProductToUser(fakeCtx, payment.productData, testiDeposit);
       } else {
@@ -1198,6 +1714,14 @@ export async function rejectManualPayment(botOrCtx, ctxOrId, maybeIdOrIndex) {
     return;
   }
 
+  const rejectVoucherCode = payment.voucherCode || payment.productData?.__voucherCode || null;
+  const rejectVoucherRedeemed = Boolean(
+    payment.voucherRedeemed || payment.productData?.__voucherRedeemed
+  );
+  if (rejectVoucherCode && rejectVoucherRedeemed) {
+    await voucherRepo.rollbackVoucher(rejectVoucherCode, payment.userId);
+  }
+
   try {
     await ctx.editMessageCaption(
       `<blockquote><b>❌ TRANSFERAN DIBATALKAN</b>\n\n<b>👤 User:</b> ${payment.userName}\n<b>🛒 Item:</b> ${payment.itemName}\n<b>💰 Amount:</b> ${toRupiah(payment.amount)}\n<b>⏰ Rejected:</b> ${new Date(payment.rejectedAt).toLocaleString()}</blockquote>`,
@@ -1243,6 +1767,9 @@ export async function cancelTransaction(ctx) {
 
     delete activeTransactions[userId];
     await releaseReserved(userId);
+    if (active.voucherCode && active.voucherRedeemed) {
+      await voucherRepo.rollbackVoucher(active.voucherCode, userId);
+    }
     if (userState[userId]) delete userState[userId];
     delete checkoutDraft[userId];
 
@@ -1250,9 +1777,17 @@ export async function cancelTransaction(ctx) {
       parse_mode: 'HTML',
     });
   } else if (userState[userId] && userState[userId].step === 'PAYMENT_MANUAL_PENDING') {
+    const pendingState = userState[userId];
     delete userState[userId];
     delete checkoutDraft[userId];
     await releaseReserved(userId);
+    const pendingCode = pendingState.voucherCode || pendingState.productData?.__voucherCode || null;
+    const pendingRedeemed = Boolean(
+      pendingState.voucherRedeemed || pendingState.productData?.__voucherRedeemed
+    );
+    if (pendingCode && pendingRedeemed) {
+      await voucherRepo.rollbackVoucher(pendingCode, userId);
+    }
 
     await safeReply(ctx, '<blockquote>✅ <b>Transaksi dibatalkan.</b></blockquote>', {
       parse_mode: 'HTML',

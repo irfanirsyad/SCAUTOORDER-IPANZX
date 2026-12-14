@@ -11,6 +11,7 @@ import { loadUsers } from '../storage/repositories/usersRepo.js';
 import { stats as getTrxStats } from '../storage/repositories/trxLogRepo.js';
 import { get as getSetting } from '../storage/repositories/settingsRepo.js';
 import { nokosmRepo, noktelRepo } from '../storage/repositories/nokosRepo.js';
+import * as walletRepo from '../storage/repositories/walletRepo.js';
 import { toRupiah, formatUptime } from '../utils/format.js';
 import { getUptimeMs } from '../core/state.js';
 import { isOwner as isOwnerId } from '../core/auth.js';
@@ -34,6 +35,7 @@ export function buildStartKeyboard(isOwner = false, restok = false) {
     [btn('Order Nomor', 'menu_order_number', 'primary', 'card'), btn('Role Layanan', 'menu_up_role', 'success', 'crown')],
     [btn('Order Script', 'shop_menu', 'success', 'catatan'), btn('Create VPS D.O', 'buyvps_start', 'primary', 'ram')],
     [btn('Order Panel', 'order_panel', 'primary', 'panel'), btn('Live Chats', 'live_chats', 'success', 'chat')],
+    [btn('Dompet & Saldo', 'menu_wallet', 'success', 'card'), btn('Referral', 'menu_referral', 'primary', 'crown')],
     [btn('Leaderboard Pembeli', 'menu_leaderboard', 'success', 'star'), btn('Info Bot', 'menu_info_bot', 'primary', 'light')],
     [
       btn('Ketentuan Layanan', 'menu_ketentuan', 'primary', 'catatan'),
@@ -109,6 +111,14 @@ export function buildStartStats(ctx, overrides = {}) {
   }
   const produk = (db.scripts || []).length + (db.customProducts || []).length;
   const u = ctx && ctx.from ? ctx.from : {};
+  let walletBalance = 0;
+  try {
+    if (u.id !== undefined && u.id !== null && String(u.id).trim() !== '') {
+      walletBalance = walletRepo.getBalance(u.id);
+    }
+  } catch (err) {
+    console.warn('[richStart] baca saldo wallet gagal:', err?.message || err);
+  }
 
   return {
     totalUsers: users.length,
@@ -119,6 +129,7 @@ export function buildStartStats(ctx, overrides = {}) {
     totalTrx: trx.count || 0,
     username: u.username || '',
     userId: u.id || '',
+    walletBalance,
     runtime: formatUptime(getUptimeMs()),
     userName: `${u.first_name || ''} ${u.last_name || ''}`.trim() || u.username || 'Kak',
     waCount: wa,
@@ -145,9 +156,20 @@ export function startBodyHtml(stats, imgTop, album = []) {
     [`${pe('💳')} Pembayaran`, 'QRIS Manual atau QRIS Otomatis'],
     [`${pe('🛡')} Jaminan`, 'Diproses instan, legal &amp; bergaransi'],
   ];
+  let walletBalance = Number(stats.walletBalance);
+  if (!Number.isFinite(walletBalance)) {
+    try {
+      walletBalance = stats.userId ? walletRepo.getBalance(stats.userId) : 0;
+    } catch (err) {
+      console.warn('[richStart] baca saldo wallet gagal:', err?.message || err);
+      walletBalance = 0;
+    }
+  }
+
   const infoRows = [
     [`${pe('👤')} Member`, `<b>${user}</b>`],
     [`${pe('🆔')} User ID`, `<code>${esc(stats.userId || '-')}</code>`],
+    [`${pe('💳')} Saldo Wallet`, `<b>${esc(toRupiah(walletBalance))}</b>`],
     [`${pe('💰')} Total Pendapatan Bot`, `<b>${esc(stats.totalPendapatan || 'Rp 0')}</b>`],
     [`${pe('👥')} Total Member Terdaftar`, `<b>${Number(stats.totalUsers || 0)}</b>`],
     [`${pe('🧾')} Total Transaksi`, `<b>${Number(stats.totalTrx || 0)}x</b>`],

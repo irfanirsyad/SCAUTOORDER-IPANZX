@@ -38,6 +38,9 @@ export const DB_PATHS = Object.freeze({
   saldoOtp: path.join(DATABASE_DIR, 'saldoOtp.json'),
   doKeys: path.join(DATABASE_DIR, 'do_keys.json'),
   premiumEmoji: path.join(DATABASE_DIR, 'premium_emoji.json'),
+  wallets: path.join(DATABASE_DIR, 'wallets.json'),
+  vouchers: path.join(DATABASE_DIR, 'vouchers.json'),
+  referrals: path.join(DATABASE_DIR, 'referrals.json'),
 });
 
 /** Legacy root JSON file paths used only for one-time safe migration */

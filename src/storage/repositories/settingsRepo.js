@@ -15,6 +15,9 @@ export function defaults() {
     qrisManual: true,        // QRIS MANUAL bisa dipilih pembeli
     kipayApiKey: '',         // opsional: timpa apikey KiPay lewat bot (kosong = pakai config)
     kipayBaseUrl: '',
+    referralEnabled: true,
+    referralPercent: 5,
+    referralMinOrder: 1000,
   };
 }
 
