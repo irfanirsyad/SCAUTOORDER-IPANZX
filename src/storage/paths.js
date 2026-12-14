@@ -41,6 +41,7 @@ export const DB_PATHS = Object.freeze({
   wallets: path.join(DATABASE_DIR, 'wallets.json'),
   vouchers: path.join(DATABASE_DIR, 'vouchers.json'),
   referrals: path.join(DATABASE_DIR, 'referrals.json'),
+  configOverrides: path.join(DATABASE_DIR, 'config_overrides.json'),
 });
 
 /** Legacy root JSON file paths used only for one-time safe migration */

@@ -56,6 +56,29 @@ export function readJsonSync(filePath, fallback) {
  * @param {unknown} data
  * @param {{ pretty?: boolean }} [options]
  */
+function renameWithRetrySync(tmpPath, filePath) {
+  const maxAttempts = 5;
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      fs.renameSync(tmpPath, filePath);
+      return;
+    } catch (err) {
+      const retryable = err && (err.code === 'EPERM' || err.code === 'EBUSY' || err.code === 'EACCES');
+      if (!retryable) throw err;
+      if (attempt === maxAttempts) {
+        // Fallback aman di Windows ketika AV/indexer mengunci rename sesaat
+        fs.copyFileSync(tmpPath, filePath);
+        try {
+          fs.unlinkSync(tmpPath);
+        } catch {
+          // Best-effort cleanup
+        }
+        return;
+      }
+    }
+  }
+}
+
 export function writeJsonAtomicSync(filePath, data, options = {}) {
   const { pretty = true } = options;
   ensureDirSync(path.dirname(filePath));
@@ -65,7 +88,7 @@ export function writeJsonAtomicSync(filePath, data, options = {}) {
 
   try {
     fs.writeFileSync(tmpPath, payload, 'utf8');
-    fs.renameSync(tmpPath, filePath);
+    renameWithRetrySync(tmpPath, filePath);
   } catch (err) {
     try {
       if (fs.existsSync(tmpPath)) {

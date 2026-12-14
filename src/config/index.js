@@ -2,6 +2,16 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { str, num, bool, json, csv } from './env.js';
+import {
+  deriveWatermark,
+  deriveScriptSlug,
+  deriveScriptPrefix,
+  readOverrides,
+  setOverride,
+  resetOverride,
+  resetAllOverrides,
+  applyOverridesToConfig,
+} from '../storage/repositories/configOverrideRepo.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -55,16 +65,6 @@ function normalizeOwnerIds(fallbackId) {
   return normalized;
 }
 
-function deriveWatermark(username, user, fallbackName) {
-  const cleanUsername = String(username || '').trim().replace(/^@+/, '');
-  if (cleanUsername) return `@${cleanUsername}`;
-
-  const cleanUser = String(user || '').trim();
-  if (cleanUser) return cleanUser.startsWith('@') ? cleanUser : `@${cleanUser}`;
-
-  return String(fallbackName || 'Auto Order Ipanzx').trim() || 'Auto Order Ipanzx';
-}
-
 function normalizeDoKeyList(keys) {
   if (!Array.isArray(keys)) return [];
   return keys.map((k) => String(k ?? '').trim());
@@ -91,7 +91,9 @@ const panelKey = str('PANEL_PLTA');
 const ownerId = num('OWNER_ID', 7936048379);
 const ownerUsername = str('OWNER_USERNAME');
 const ownerUser = str('OWNER_USER');
-const botName = str('BOT_NAME', 'Auto Order Ipanzx');
+const botName = str('SCRIPT_NAME') || str('BOT_NAME', 'Auto Order Ipanzx');
+const scriptSlug = deriveScriptSlug(botName);
+const scriptPrefix = deriveScriptPrefix(botName);
 const panelStartup = str('PANEL_STARTUP', 'npm start');
 const panelImage = str('PANEL_IMAGE', 'ghcr.io/parkervcp/yolks:nodejs_24');
 
@@ -110,6 +112,9 @@ export const config = {
   ownerIds: normalizeOwnerIds(ownerId),
   strukKePembeli: bool('STRUK_KE_PEMBELI', true),
   strukMode: str('STRUK_MODE', 'lipat'),
+  scriptName: botName,
+  scriptSlug,
+  scriptPrefix,
   watermark: deriveWatermark(ownerUsername, ownerUser, botName),
 
   // 2. Lisensi token
@@ -203,6 +208,7 @@ export const config = {
   panel: {
     domain: str('PANEL_DOMAIN'),
     apikey: panelKey,
+    clientKey: str('PANEL_PLTC'),
     nestId: num('PANEL_NEST_ID', 0),
     eggId: num('PANEL_EGG_ID', 0),
     locationId: num('PANEL_LOCATION_ID', 0),
@@ -251,6 +257,48 @@ export function setDoApiKeys(keys) {
   fs.writeFileSync(DO_KEYS_FILE, JSON.stringify(normalized, null, 2), 'utf8');
 
   return config.ApiDO;
+}
+
+const BASE_CONFIG_SNAPSHOT = Object.freeze(structuredClone(config));
+
+// Apply persisted bot-config overrides immediately on boot.
+applyOverridesToConfig(config, readOverrides(), BASE_CONFIG_SNAPSHOT);
+
+/**
+ * Persist a config override atomically and apply it to `config` in memory immediately.
+ * @param {string} key
+ * @param {any} value
+ */
+export async function applyConfigOverride(key, value) {
+  const overrides = await setOverride(key, value);
+  applyOverridesToConfig(config, overrides, BASE_CONFIG_SNAPSHOT);
+  return overrides;
+}
+
+/**
+ * Remove a single config override atomically and restore its `.env` base value in memory.
+ * @param {string} key
+ */
+export async function resetConfigOverride(key) {
+  const overrides = await resetOverride(key);
+  applyOverridesToConfig(config, overrides, BASE_CONFIG_SNAPSHOT);
+  return overrides;
+}
+
+/**
+ * Clear all config overrides atomically and restore all `.env` base values in memory.
+ */
+export async function resetAllConfigOverrides() {
+  const overrides = await resetAllOverrides();
+  applyOverridesToConfig(config, overrides, BASE_CONFIG_SNAPSHOT);
+  return overrides;
+}
+
+/**
+ * Return a deep clone of the initial `.env`-derived config snapshot (before overrides).
+ */
+export function getBaseConfigSnapshot() {
+  return structuredClone(BASE_CONFIG_SNAPSHOT);
 }
 
 export default config;

@@ -50,7 +50,8 @@ export function formatActor(from) {
  */
 export function classifyUpdate(ctx) {
   const userId = ctx?.from?.id;
-  const activeStep = userId ? userState[userId]?.step : null;
+  const activeState = userId ? userState[userId] : null;
+  const activeStep = activeState?.step || null;
 
   if (ctx?.callbackQuery?.data) {
     const data = String(ctx.callbackQuery.data);
@@ -77,7 +78,10 @@ export function classifyUpdate(ctx) {
     if (msg.audio || msg.voice) return { tag: 'MEDIA', detail: msg.audio ? 'audio' : 'voice' };
 
     if (trimmed) {
-      if (activeStep && SENSITIVE_STEPS.has(activeStep)) {
+      const isSensitive =
+        (activeStep && SENSITIVE_STEPS.has(activeStep)) ||
+        (activeStep === 'WAITING_CONFIG_VALUE' && Boolean(activeState?.isSecret));
+      if (isSensitive) {
         return { tag: 'MSG', detail: `[step:${activeStep}] ***REDACTED***` };
       }
       const stepPrefix = activeStep ? `[step:${activeStep}] ` : '';

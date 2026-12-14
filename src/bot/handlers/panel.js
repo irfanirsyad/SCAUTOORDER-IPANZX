@@ -72,10 +72,11 @@ function opDraft(o) {
 }
 
 function autoServerName(o) {
-  let base = String(o.username || o.firstName || 'ipanzx')
+  const fallbackPrefix = config.scriptPrefix || 'bot';
+  let base = String(o.username || o.firstName || fallbackPrefix)
     .replace(/[^A-Za-z0-9]/g, '')
     .slice(0, 14);
-  if (base.length < 3) base = `ipanzx${base}`.slice(0, 14);
+  if (base.length < 3) base = `${fallbackPrefix}${base}`.slice(0, 14);
   return base + Math.floor(100 + Math.random() * 900);
 }
 

@@ -2,6 +2,7 @@
 .env
 .env.*
 !.env.example
+database/config_overrides.json
 
 # Dependencies
 node_modules/

@@ -17,6 +17,7 @@ import { registerPanelHandlers } from './bot/handlers/panel.js';
 import { registerVpsHandlers } from './bot/handlers/vps.js';
 import { registerOwnerHandlers } from './bot/handlers/owner.js';
 import { registerGrowthHandlers } from './bot/handlers/growth.js';
+import { registerConfigEditorHandlers } from './bot/handlers/configEditor.js';
 import { registerLiveChatHandlers } from './bot/handlers/livechat.js';
 import { registerToolsHandlers } from './bot/handlers/tools.js';
 import { registerTextRouter } from './bot/handlers/textRouter.js';
@@ -62,6 +63,7 @@ export function createConfiguredBot(options = {}) {
   registerVpsHandlers(bot);
   registerOwnerHandlers(bot);
   registerGrowthHandlers(bot);
+  registerConfigEditorHandlers(bot);
   registerLiveChatHandlers(bot);
   registerToolsHandlers(bot);
   registerTextRouter(bot);

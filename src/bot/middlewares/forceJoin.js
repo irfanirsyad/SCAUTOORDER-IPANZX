@@ -157,7 +157,7 @@ export function buildBlocks(status) {
       is_bordered: true,
       is_striped: true,
       cells: [
-        [cell({ type: 'bold', text: 'INFORMASI LAYANAN DIGITAL IPANZX' }, { header: true, align: 'center' })],
+        [cell({ type: 'bold', text: `INFORMASI LAYANAN ${String(config.scriptName || config.botName || 'AUTO ORDER').toUpperCase()}` }, { header: true, align: 'center' })],
         [
           cell(
             'Selamat datang! Untuk membuka seluruh fitur bot, silakan bergabung ke Channel 1 dan Channel 2, lalu tekan tombol Check Verified.',
@@ -195,7 +195,7 @@ export function buildBlocks(status) {
 }
 
 export function buildHtml(status) {
-  const t1 = `<blockquote><b>${esc('INFORMASI LAYANAN DIGITAL IPANZX')}</b>\nSelamat datang. Untuk membuka seluruh fitur bot, silakan bergabung ke semua channel, lalu tekan tombol CHECK STATUS.</blockquote>`;
+  const t1 = `<blockquote><b>${esc(`INFORMASI LAYANAN ${String(config.scriptName || config.botName || 'AUTO ORDER').toUpperCase()}`)}</b>\nSelamat datang. Untuk membuka seluruh fitur bot, silakan bergabung ke semua channel, lalu tekan tombol CHECK STATUS.</blockquote>`;
   const rows = status
     .map(
       (x, i) =>

@@ -25,13 +25,13 @@ const FONT = 'Sans';
 
 const KINDS = {
   bayar: {
-    title: 'PEMBAYARAN AUTO ORDER BERHASIL',
+    title: `PEMBAYARAN ${String(config.scriptName || config.botName || 'AUTO ORDER').toUpperCase()} BERHASIL`,
     badge: 'LUNAS',
     sub: 'Pembayaran QRIS masuk, order diproses otomatis',
     icon: '💰',
   },
   selesai: {
-    title: 'TRANSAKSI AUTO ORDER SELESAI',
+    title: `TRANSAKSI ${String(config.scriptName || config.botName || 'AUTO ORDER').toUpperCase()} SELESAI`,
     badge: 'SELESAI',
     sub: 'Produk sudah dikirim / ditambahkan ke user',
     icon: '📦',
@@ -43,7 +43,7 @@ const KINDS = {
     icon: '💳',
   },
   error: {
-    title: 'ERROR AUTO ORDER',
+    title: `ERROR ${String(config.scriptName || config.botName || 'AUTO ORDER').toUpperCase()}`,
     badge: 'ERROR',
     sub: 'Ada kendala pada proses order, cek segera!',
     icon: '🚨',
@@ -216,7 +216,7 @@ export function createNotifBanner(raw) {
   ctx.fillStyle = grad(ctx, 0, 0, W, 0, C.d1, C.d2);
   ctx.fillRect(0, H - 80, W, 80);
   const foot = [
-    ['AUTO ORDER', 'Dipantau otomatis'],
+    [String(config.scriptName || config.botName || 'AUTO ORDER').toUpperCase(), 'Dipantau otomatis'],
     ['NOTIF REALTIME', 'Langsung ke channel'],
     ['ADMIN ONLY', 'Khusus catatan admin'],
   ];
@@ -369,7 +369,7 @@ export async function createUserBanner(raw) {
   ctx.fillStyle = grad(ctx, 0, 0, W, 0, C.d1, C.d2);
   ctx.fillRect(0, H - 80, W, 80);
   const foot = [
-    ['AUTO ORDER', 'Dipantau otomatis'],
+    [String(config.scriptName || config.botName || 'AUTO ORDER').toUpperCase(), 'Dipantau otomatis'],
     ['NOTIF REALTIME', 'Langsung ke channel'],
     ['ADMIN ONLY', 'Khusus catatan admin'],
   ];

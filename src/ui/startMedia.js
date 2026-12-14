@@ -127,7 +127,7 @@ export async function prepareStartAudio(telegram) {
       if (buf.length < 5 * 1024 || (contentType && !/(audio|mpeg|octet-stream)/.test(contentType))) {
         throw new Error('hasil unduhan bukan file audio MP3 yang valid');
       }
-      const title = config.startAudioTitle || 'Auto Order Ipanzx';
+      const title = config.startAudioTitle || config.scriptName || config.botName || 'Auto Order';
       const sent = await telegram.sendAudio(
         chatId,
         { source: buf, filename: `${title}.mp3` },

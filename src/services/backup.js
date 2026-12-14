@@ -22,6 +22,7 @@ export const BACKUP_IGNORE_PATTERNS = Object.freeze([
   '*.tmp',
   '**/*.tmp',
   'database/panel_api.json',
+  'database/config_overrides.json',
   'database/*.tmp',
   'database/**/*.tmp',
 ]);

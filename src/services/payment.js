@@ -364,7 +364,7 @@ async function kipayRequest(method, endpoint, body, extra = {}) {
       headers: {
         'Content-Type': 'application/json',
         Accept: 'application/json',
-        'User-Agent': 'ipanzx-auto-order',
+        'User-Agent': config.scriptSlug || 'auto-order',
       },
       ...extra,
     });
